@@ -1,4 +1,4 @@
-"""Entry point for NV1 diagnostics and the keyboard-confirmed prototype."""
+"""Entry point for NV1 diagnostics and the communication prototype."""
 
 import sys
 
@@ -12,7 +12,7 @@ def main(argv: list[str] | None = None) -> int:
 
         return communicate(args[1:])
     if args in (["-h"], ["--help"]):
-        print("For the Stage 4 prototype, run python main.py communicate --help.")
+        print("For keyboard and webcam controls, run python main.py communicate --help.")
     return audio_diagnostic(args)
 
 if __name__ == "__main__":

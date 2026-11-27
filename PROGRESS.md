@@ -194,6 +194,14 @@ Also check the following:
 - On 2026-11-27, all 73 tests passed with Python 3.11.18 on Windows, including 21 new Stage 4 tests. Coverage includes the full workflow with mocked providers and hardware, out-of-order and repeated confirmations, rejected candidates, expiry, cancellation, private and public playback failures, and unavailable or changed endpoints. `pip check` passed.
 - Live endpoint discovery found separate WASAPI AirPods headphones and USB speakers. Both accepted 48 kHz stereo in native format probes without playing audio. The AirPods microphone appeared only as WDM-KS, and the application had no OpenAI API key. Live synthesis, audible routing, and the end-to-end AirPods microphone loop remain unverified. See the [Stage 4 hardware test](README.md#run-the-keyboard-confirmed-prototype-stage-4).
 
+## Stage 5 — hands-free gesture recognition
+
+- Implemented explicit webcam selection, local MediaPipe landmarks, pitch/yaw/roll estimation, neutral calibration, adjustable gesture sensitivity, temporal nod/shake recognition, debouncing and cooldown. The standalone diagnostic shows head angles, movement phase and gesture indicators.
+- Added webcam decisions to the Stage 4 terminal. Only a fresh gesture after private playback can use the current attempt and candidate token. Missing or ambiguous faces, stalled frames, camera disconnection and expired or stale events fail closed. Keyboard controls remain available.
+- Verified local CPU inference with the versioned model on a blank image and Google's public MediaPipe portrait. The blank produced no pose. The portrait produced approximately 3.9° pitch, 1.9° yaw and 0.8° roll. No webcam footage was uploaded or saved.
+- On 2026-11-27, all 87 automated tests passed on Windows with Python 3.11.18, including 14 Stage 5 tests. Synthetic traces covered nods, shakes, conversation-sized movements, off-axis motion, face loss, cooldown and timeout. The workflow test rejected the first private preview by shake and delivered only the second preview after a nod. Frozen frames, disconnection, stale tokens and keyboard fallback were also exercised. `pip check` passed with the vision dependencies installed.
+- The Windows DirectShow probe found no available camera at indices 0–4. Physical gesture accuracy, false confirmations during conversation, and the live AirPods/webcam loop remain unverified. The [calibration and physical test procedure](README.md#calibrate-and-test-webcam-gestures-stage-5) includes rejection, expiry and camera loss.
+
 ## Pending stages
 
-Stages 5–8 are pending. Physical verification of the Stage 1–4 workflow remains pending.
+Stages 6–8 and physical verification of the integrated prototype remain pending.

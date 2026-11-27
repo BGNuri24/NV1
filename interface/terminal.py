@@ -2,7 +2,8 @@
 
 import argparse
 import sys
-from contextlib import contextmanager
+from collections.abc import Callable
+from contextlib import ExitStack, contextmanager
 from itertools import count
 from threading import Event, Thread
 from time import monotonic, sleep
@@ -12,8 +13,11 @@ from ai.synthesis import OpenAISynthesizer, SynthesisError
 from ai.transcription import OpenAITranscriber, TranscriptionError
 from audio.errors import AudioError
 from audio.session import AudioSession, validate_record_seconds
-from config import AudioSettings, ReconstructionSettings, SynthesisSettings, TranscriptionSettings
-from core.workflow import CommunicationWorkflow, Decision, State
+from config import AudioSettings, GestureSettings, ReconstructionSettings, SynthesisSettings, TranscriptionSettings
+from core.workflow import CommunicationWorkflow, Confirmation, Decision, State
+from interface.gesture_controls import GestureControls, GestureDecision, calibrate
+from vision.camera import CameraError, LocalCamera, add_camera_options
+from vision.gestures import MAX_GAP
 
 _ESCAPE = "\x1b"
 _KEY_POLL_SECONDS = 0.03
@@ -61,12 +65,20 @@ class WindowsKeyboard:
             reader.join()
             self._drain(stop)
 
-    def read_command(self, prompt: str, *, expires_at: float | None = None) -> str | None:
+    def read_command(
+        self, prompt: str, *, expires_at: float | None = None,
+        poll_gesture: Callable[[], GestureDecision | None] | None = None,
+    ) -> str | GestureDecision | None:
         print(prompt, end="", flush=True)
         command: list[str] = []
         while expires_at is None or monotonic() < expires_at:
             key = self._key()
             if key is None:
+                if poll_gesture is not None and not command:
+                    event = poll_gesture()
+                    if event is not None:
+                        print()
+                        return event
                 sleep(_KEY_POLL_SECONDS)
             elif key in ("\r", "\n", _ESCAPE):
                 print()
@@ -82,7 +94,8 @@ class WindowsKeyboard:
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="NV1 Stage 4 keyboard-confirmed speech")
+    parser = argparse.ArgumentParser(description="NV1 speech with keyboard or webcam confirmation")
+    add_camera_options(parser)
     parser.add_argument("--input", help="Exact WASAPI microphone name.")
     parser.add_argument("--private", help="Exact WASAPI AirPods output name.")
     parser.add_argument("--public", help="Exact WASAPI computer speaker name.")
@@ -105,7 +118,30 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _run(workflow: CommunicationWorkflow, keyboard: WindowsKeyboard, seconds: float) -> int:
+def _read_choice(keyboard: WindowsKeyboard, confirmation: Confirmation, challenge: int,
+                 gestures: GestureControls | None) -> str | GestureDecision | None:
+    prompt = f"Private preview finished. Y {challenge} to speak, N {challenge} to reject, then Enter: "
+    if gestures is not None and not gestures.failed:
+        gestures.arm(confirmation)
+        print("Face forward briefly, then nod to speak or shake your head to reject.")
+    try:
+        while True:
+            choice = keyboard.read_command(prompt, expires_at=confirmation.expires_at,
+                                           poll_gesture=gestures.poll if gestures is not None else None)
+            if isinstance(choice, GestureDecision):
+                if choice.confirmation == confirmation and 0 <= monotonic() - choice.observed_at <= MAX_GAP:
+                    return choice
+            elif choice in (None, _ESCAPE, f"y {challenge}", f"n {challenge}"):
+                return choice
+            else:
+                print("Use the code shown for this preview, or press Escape to cancel.")
+    finally:
+        if gestures is not None:
+            gestures.disarm()
+
+
+def _run(workflow: CommunicationWorkflow, keyboard: WindowsKeyboard, seconds: float,
+         gestures: GestureControls | None = None) -> int:
     challenges = count(1)
     print("NV1 uses an AI-generated voice. Tell anyone who will hear the computer speakers.")
     print("Press Escape to cancel an attempt. Use Ctrl+C to exit at any time.")
@@ -122,20 +158,19 @@ def _run(workflow: CommunicationWorkflow, keyboard: WindowsKeyboard, seconds: fl
 
         while (confirmation := workflow.pending_confirmation) is not None:
             challenge = next(challenges)
-            prompt = f"Private preview finished. Y {challenge} to speak, N {challenge} to reject, then Enter: "
-            while True:
-                choice = keyboard.read_command(prompt, expires_at=confirmation.expires_at)
-                if choice is None:
-                    break
-                if choice == _ESCAPE:
-                    workflow.cancel(confirmation.attempt_id)
-                    break
-                if choice in (f"y {challenge}", f"n {challenge}"):
-                    decision = Decision.CONFIRM if choice.startswith("y ") else Decision.REJECT
-                    with keyboard.during_operation(stop):
+            choice = _read_choice(keyboard, confirmation, challenge, gestures)
+            if choice is None:
+                continue  # The gate expires the candidate on the next pending_confirmation check.
+            if choice == _ESCAPE:
+                workflow.cancel(confirmation.attempt_id)
+            else:
+                with keyboard.during_operation(stop):
+                    if isinstance(choice, GestureDecision):
+                        if 0 <= monotonic() - choice.observed_at <= MAX_GAP:
+                            workflow.decide(choice.confirmation, choice.decision)
+                    else:
+                        decision = Decision.CONFIRM if choice.startswith("y ") else Decision.REJECT
                         workflow.decide(confirmation, decision)
-                    break
-                print("Use the code shown for this preview, or press Escape to cancel.")
 
         if workflow.state is State.CLARIFICATION_REQUIRED:
             print(f"Clarification needed: {workflow.message!r}")
@@ -167,7 +202,18 @@ def main(argv: list[str] | None = None) -> int:
         routes = audio.output_routes()
         print(f"Private AirPods output: {routes.private.label}")
         print(f"Public speaker output: {routes.public.label}")
-        return _run(workflow, keyboard, args.seconds)
+        with ExitStack() as resources:
+            controls = None
+            if args.camera is not None:
+                settings = GestureSettings(args.camera, args.face_model, args.gesture_sensitivity)
+                try:
+                    camera = resources.enter_context(LocalCamera(settings))
+                    controls = GestureControls(camera, calibrate(camera))
+                    controls.disarm()
+                except CameraError as exc:
+                    resources.close()
+                    print(f"{exc} Continuing with keyboard controls.")
+            return _run(workflow, keyboard, args.seconds, controls)
     except (AudioError, TranscriptionError, ReconstructionError, SynthesisError, ValueError) as exc:
         print(f"NV1 could not start: {exc}", file=sys.stderr)
         return 1
