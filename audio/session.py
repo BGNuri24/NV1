@@ -1,6 +1,7 @@
 """Sequential audio operations on independently selected endpoints."""
 
 from contextlib import closing
+from dataclasses import dataclass
 from math import isfinite
 from threading import Event, Lock
 from time import monotonic, sleep
@@ -10,7 +11,7 @@ import sounddevice as sd
 from numpy.typing import NDArray
 
 from audio.devices import Device, StreamFormat, negotiate_format, resolve_device
-from audio.errors import AudioStreamError
+from audio.errors import AudioCancelled, AudioDeviceError, AudioStreamError
 from audio.wav import AudioClip
 from config import AudioSettings
 
@@ -26,7 +27,8 @@ def validate_record_seconds(seconds: float) -> float:
 
 
 def _exchange_frames(
-    device: Device, stream_format: StreamFormat, samples: NDArray[np.float32], *, recording: bool
+    device: Device, stream_format: StreamFormat, samples: NDArray[np.float32], *,
+    recording: bool, stop: Event | None = None,
 ) -> None:
     finished = Event()
     position = 0
@@ -39,6 +41,8 @@ def _exchange_frames(
         # PortAudio can present a partial final buffer or prime the output with a full one.
         if not recording:
             data.fill(0)
+        if stop is not None and stop.is_set():
+            raise sd.CallbackAbort
         if (recording and status.input_overflow) or (not recording and status.output_underflow):
             status_error = str(status)
             raise sd.CallbackAbort
@@ -63,10 +67,12 @@ def _exchange_frames(
             finished_callback=finished.set,
         )
         with closing(stream):
+            if stop is not None and stop.is_set():
+                raise AudioCancelled("Playback cancelled.")
             stream.start()
             # A completed output callback can leave buffered frames for PortAudio to drain.
             timeout = len(samples) / stream_format.sample_rate + max(3.0, 2 * stream.latency)
-            if not finished.wait(timeout):
+            if not _wait_for_completion(stream, finished, timeout, stop):
                 stream.abort()
                 status_error = "timed out waiting for the device"
     except sd.PortAudioError as exc:
@@ -81,6 +87,23 @@ def _exchange_frames(
             f"{operation.capitalize()} incomplete on {device.label} ({detail}). "
             "Check whether the device disconnected, reconnect it and rerun the list command."
         )
+
+
+def _wait_for_completion(stream, finished: Event, timeout: float, stop: Event | None) -> bool:
+    if stop is None:
+        return finished.wait(timeout)
+    deadline = monotonic() + timeout
+    while not stop.is_set():
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            return finished.is_set()
+        if finished.wait(min(0.05, remaining)):
+            break
+    if stop.is_set():
+        if not finished.is_set():
+            stream.abort()
+        raise AudioCancelled("Playback cancelled.")
+    return True
 
 
 def _capture_until(
@@ -147,6 +170,12 @@ def _tone(frequency: int) -> AudioClip:
     return AudioClip(samples[:, None], rate)
 
 
+@dataclass(frozen=True, slots=True)
+class PlaybackRoutes:
+    private: Device
+    public: Device
+
+
 class AudioSession:
     def __init__(self, settings: AudioSettings) -> None:
         self.settings = settings
@@ -200,8 +229,35 @@ class AudioSession:
         with _stream_lock:
             self._play(self.public_output(), _tone(660))
 
+    def output_routes(self) -> PlaybackRoutes:
+        private = self.private_output()
+        public = self.public_output()
+        if private.index == public.index:
+            raise AudioDeviceError("Private and public output must use different endpoints.")
+        return PlaybackRoutes(private, public)
+
+    def play_preview(self, routes: PlaybackRoutes, clip: AudioClip, stop: Event) -> None:
+        self._play_candidate(routes, routes.private, clip, stop)
+
+    def _play_confirmed(self, routes: PlaybackRoutes, clip: AudioClip, stop: Event) -> None:
+        """Hardware boundary called by the workflow's confirmation gate."""
+        self._play_candidate(routes, routes.public, clip, stop)
+
+    def _play_candidate(self, routes: PlaybackRoutes, device: Device, clip: AudioClip, stop: Event) -> None:
+        with _stream_lock:
+            if stop.is_set():
+                raise AudioCancelled("Playback cancelled.")
+            if self.output_routes() != routes:
+                raise AudioDeviceError("The selected output routes changed. Reconnect and rerun the device list.")
+            if device == routes.public:
+                negotiate_format(routes.private, "output", clip.sample_rate)
+            self._play(device, clip, stop=stop)
+
     @staticmethod
-    def _play(device: Device, clip: AudioClip) -> None:
+    def _play(device: Device, clip: AudioClip, *, stop: Event | None = None) -> None:
         stream_format = negotiate_format(device, "output", clip.sample_rate)
         samples = clip.for_playback(stream_format.sample_rate, stream_format.channels)
-        _exchange_frames(device, stream_format, samples, recording=False)
+        if stop is None:
+            _exchange_frames(device, stream_format, samples, recording=False)
+        else:
+            _exchange_frames(device, stream_format, samples, recording=False, stop=stop)
