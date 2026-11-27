@@ -76,4 +76,10 @@ stateDiagram-v2
     ERROR --> IDLE: clear error
 ```
 
-A cancellation during processing returns to idle once the current operation closes. Errors go through `ERROR` with an empty candidate cache. Later stages can connect gesture input through the same decision gate and add consented personalization using confirmed examples.
+A cancellation during processing returns to idle once the current operation closes. Errors go through `ERROR` with an empty candidate cache.
+
+## Stage 5 webcam decisions
+
+OpenCV drains the explicitly selected DirectShow camera on a reader thread. During calibration or an active decision window, MediaPipe Face Landmarker estimates a facial transformation matrix locally from the latest fresh frame. The vision layer derives pitch, yaw and roll only when one face is visible. The standalone diagnostic displays the local image and recognition state.
+
+After private playback, the terminal arms a fresh movement tracker for the existing `Confirmation`. The tracker requires a centered dwell, two sustained opposite excursions on one axis and a centered finish. A cooldown persists across candidates. The terminal checks the observation time and passes the original attempt and candidate token to the existing single-use gate. Face loss, ambiguous faces, a tracking gap or an excessive head turn after acquisition disable gestures for that preview. Keyboard decisions remain available through the same gate.

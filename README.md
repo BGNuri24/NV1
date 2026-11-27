@@ -148,6 +148,37 @@ The default confirmation window is 30 seconds and starts after private playback 
 - The three flags in the command separately authorize sending microphone audio for transcription, transcript text for reconstruction, and candidate text and voice settings for synthesis. You can also set `SECOND_VOICE_CLOUD_CONSENT`, `SECOND_VOICE_RECONSTRUCTION_CONSENT`, and `SECOND_VOICE_TTS_CONSENT` to `yes` in `.env`. Synthesis opens a fresh Realtime connection for each candidate and sends only the current candidate text and synthesis settings. OpenAI's default abuse-monitoring retention can apply. [OpenAI API data controls](https://developers.openai.com/api/docs/guides/your-data)
 - NV1 buffers the complete synthetic audio in memory and checks the generated transcript against the proposed sentence. A changed or incomplete reading ends the attempt. Minor formatting differences such as spoken numbers rendered as words can also cause a retry. Confirmation reuses the audio from the private preview. NV1 discards the clip on delivery, rejection, cancellation, expiry, or error.
 
+## Calibrate and test webcam gestures (Stage 5)
+
+Use the project’s Windows Python 3.11 environment. From the repo root, install the vision dependencies and download Google’s Face Landmarker model once. The diagnostic runs locally without an API key. The communication pipeline still uses the three Stage 4 cloud consents for speech. [MediaPipe Face Landmarker](https://developers.google.com/edge/mediapipe/solutions/vision/face_landmarker?tab=Python)
+
+```powershell
+$StagePython = '.\.venv311\Scripts\python.exe'
+& $StagePython -m pip install -r requirements-vision.txt
+New-Item -ItemType Directory -Force .tools | Out-Null
+curl.exe --fail --location --output .tools/face_landmarker.task https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task
+Get-FileHash .tools/face_landmarker.task -Algorithm SHA256
+& $StagePython -m scripts.test_camera --list
+$CameraIndex = Read-Host 'Enter the webcam index to test'
+& $StagePython -m scripts.test_camera --camera $CameraIndex --gesture-sensitivity 1.0
+```
+
+The versioned model used in testing has SHA-256 `64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff`. The list command probes indices 0–4. Use `--list --limit 10` for a wider range. If the list is empty, connect the camera, enable Windows **Settings → Privacy & security → Camera → Let desktop apps access your camera**, close other camera apps, and list again.
+
+1. Put the camera near eye level in steady light. Sit alone in view, face forward comfortably and hold still for one second. The mirrored diagnostic shows pitch, yaw and roll in degrees. Movement tracking begins when the calibration message changes to a movement phase. Press **C** to recalibrate after moving your seat or camera.
+2. Hold center until **ready** appears. For a deliberate nod, dip your chin, lift slightly past your starting angle, then return to center. For a shake, turn left, turn right past center, then face forward. Pause briefly at both extremes and at center. Aim to finish each movement within two seconds. Look for exactly one **NOD** or **SHAKE** indicator. Rest for about two seconds between trials.
+3. Try five comfortable nods and five shakes. Then speak normally, look down and back, turn away, cover your face mid-gesture and have a second person enter the frame. Check for any unintended **NOD** or **SHAKE**. If deliberate gestures are missed, try `--gesture-sensitivity 1.2`. For unintended detections, try `0.8`. Use the value you physically verified in both commands. Press **Q** or **Escape** to close the diagnostic and release the camera.
+4. Use the Stage 4 instructions above to verify the private and public routes and set `$AirPodsMic`, `$AirPodsOut`, and `$ComputerOut` in the same PowerShell window. Run the following command, hold still for startup calibration, then press **Enter** to record.
+
+```powershell
+& $StagePython main.py communicate --input $AirPodsMic --private $AirPodsOut --public $ComputerOut --language en --camera $CameraIndex --gesture-sensitivity 1.0 --confirm-seconds 30 --cloud-consent --reconstruction-consent --tts-consent
+```
+
+5. Nod during private playback and check that the speakers stay silent. After the decision prompt appears, hold center for half a second and nod deliberately. Verify the same preview plays exactly once on the speakers. On a new attempt, shake instead. Expect the next private preview or a clarification prompt, with no public playback.
+6. On separate previews, let the decision window expire, cover the camera mid-nod, and disconnect the camera. Check that each case leaves the speakers silent. Tracking loss after a face has been acquired disables gestures for that preview. The displayed **Y/N** keyboard codes and **Escape** remain available while the window is open. Restart the command after reconnecting the camera to calibrate again.
+
+NV1 keeps calibration in memory for the session. Webcam images and facial landmarks stay on the PC. The prototype uses the selected webcam for motion and the AirPods for audio.
+
 ## Bluetooth troubleshooting
 
 - **AirPods show up only as WDM-KS or are absent.** A hands-free driver entry can appear before Windows exposes an active WASAPI endpoint. Check that the AirPods are connected in Bluetooth settings and visible under both **Input** and **Output** in **Settings → System → Sound**. Run `list` again from a fresh process. If the audio endpoints still fail to appear, remove the AirPods in Bluetooth settings, pair again, and check for updated Bluetooth and audio drivers from the PC manufacturer. [Microsoft Bluetooth audio troubleshooting](https://support.microsoft.com/en-us/windows/hardware/audio/fix-sound-or-audio-problems-in-windows)
