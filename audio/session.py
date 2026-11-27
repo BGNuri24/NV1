@@ -1,0 +1,136 @@
+"""Sequential audio operations on independently selected endpoints."""
+
+from contextlib import closing
+from math import isfinite
+from threading import Event, Lock
+from time import sleep
+
+import numpy as np
+import sounddevice as sd
+from numpy.typing import NDArray
+
+from audio.devices import Device, StreamFormat, negotiate_format, resolve_device
+from audio.errors import AudioStreamError
+from audio.wav import AudioClip
+from config import AudioSettings
+
+MAX_RECORD_SECONDS = 30
+# Serialize sessions so both microphone capture and playback own the audio stack in turn.
+_stream_lock = Lock()
+
+
+def validate_record_seconds(seconds: float) -> float:
+    if not isfinite(seconds) or not 0.1 <= seconds <= MAX_RECORD_SECONDS:
+        raise ValueError(f"Recording duration must be between 0.1 and {MAX_RECORD_SECONDS} seconds.")
+    return seconds
+
+
+def _exchange_frames(
+    device: Device, stream_format: StreamFormat, samples: NDArray[np.float32], *, recording: bool
+) -> None:
+    finished = Event()
+    position = 0
+    status_error = ""
+    operation = "recording" if recording else "playback"
+    stream_type = sd.InputStream if recording else sd.OutputStream
+
+    def callback(data, frames, _time, status):
+        nonlocal position, status_error
+        # PortAudio can present a partial final buffer or prime the output with a full one.
+        if not recording:
+            data.fill(0)
+        if (recording and status.input_overflow) or (not recording and status.output_underflow):
+            status_error = str(status)
+            raise sd.CallbackAbort
+        count = min(frames, len(samples) - position)
+        block = samples[position : position + count]
+        if recording:
+            block[:] = data[:count]
+        else:
+            data[:count] = block
+        position += count
+        if position == len(samples):
+            raise sd.CallbackStop
+
+    try:
+        stream = stream_type(
+            device=device.index,
+            samplerate=stream_format.sample_rate,
+            channels=stream_format.channels,
+            dtype="float32",
+            latency="high",
+            callback=callback,
+            finished_callback=finished.set,
+        )
+        with closing(stream):
+            stream.start()
+            # A completed output callback can leave buffered frames for PortAudio to drain.
+            timeout = len(samples) / stream_format.sample_rate + max(3.0, 2 * stream.latency)
+            if not finished.wait(timeout):
+                stream.abort()
+                status_error = "timed out waiting for the device"
+    except sd.PortAudioError as exc:
+        raise AudioStreamError(
+            f"{operation.capitalize()} failed on {device.label}. PortAudio reported {exc}. "
+            "Check the connection, close any apps using the headset and rerun the list command."
+        ) from exc
+
+    if status_error or position != len(samples):
+        detail = status_error or "the stream stopped before all frames were transferred"
+        raise AudioStreamError(
+            f"{operation.capitalize()} incomplete on {device.label} ({detail}). "
+            "Check whether the device disconnected, reconnect it and rerun the list command."
+        )
+
+
+def _tone(frequency: int) -> AudioClip:
+    rate = 48_000
+    samples = 0.12 * np.sin(2 * np.pi * frequency * np.arange(rate * 2 // 5) / rate)
+    ramp = np.linspace(0, 1, rate // 50)
+    samples[: len(ramp)] *= ramp
+    samples[-len(ramp) :] *= ramp[::-1]
+    return AudioClip(samples[:, None], rate)
+
+
+class AudioSession:
+    def __init__(self, settings: AudioSettings) -> None:
+        self.settings = settings
+
+    def microphone(self) -> Device:
+        return resolve_device(self.settings.microphone, "input", "microphone")
+
+    def private_output(self) -> Device:
+        return resolve_device(self.settings.private_output, "output", "private output")
+
+    def public_output(self) -> Device:
+        return resolve_device(self.settings.public_output, "output", "public output")
+
+    def record(self, seconds: float) -> AudioClip:
+        validate_record_seconds(seconds)
+        with _stream_lock:
+            device = self.microphone()
+            stream_format = negotiate_format(device, "input", self.settings.sample_rate)
+            samples = np.empty(
+                (round(seconds * stream_format.sample_rate), stream_format.channels), dtype=np.float32
+            )
+            _exchange_frames(device, stream_format, samples, recording=True)
+            # Hold the lock during the profile transition, after the stream has closed.
+            sleep(self.settings.settle_seconds)
+        return AudioClip(samples.mean(axis=1, keepdims=True), stream_format.sample_rate)
+
+    def play_private(self, clip: AudioClip) -> None:
+        with _stream_lock:
+            self._play(self.private_output(), clip)
+
+    def test_private_output(self) -> None:
+        self.play_private(_tone(440))
+
+    def test_public_output(self) -> None:
+        with _stream_lock:
+            self._play(self.public_output(), _tone(660))
+
+    @staticmethod
+    def _play(device: Device, clip: AudioClip) -> None:
+        stream_format = negotiate_format(device, "output", clip.sample_rate)
+        samples = clip.for_playback(stream_format.sample_rate, stream_format.channels)
+        _exchange_frames(device, stream_format, samples, recording=False)
