@@ -9,6 +9,20 @@ from pathlib import Path
 from dotenv import dotenv_values
 
 ENV_FILE = Path(__file__).resolve().with_name(".env")
+FACE_MODEL = ENV_FILE.parent / ".tools" / "face_landmarker.task"
+
+
+@dataclass(frozen=True, slots=True)
+class GestureSettings:
+    camera_index: int
+    model: Path = FACE_MODEL
+    sensitivity: float = 1.0
+
+    def __post_init__(self) -> None:
+        if self.camera_index < 0:
+            raise ValueError("Select a non-negative webcam index.")
+        if not 0.65 <= self.sensitivity <= 1.5:
+            raise ValueError("Gesture sensitivity must be between 0.65 and 1.5.")
 
 
 def validate_sample_rate(rate: int) -> int:
