@@ -49,8 +49,31 @@ flowchart LR
 - The result has `original_transcript`, zero to three distinct `suggestions` with `id` and `proposed_sentence`, `clarification_required`, and `clarification_question`. The adapter requests clarification locally if an output changes explicit numeric literals or adds or removes a recognized negation marker when the input language is English. It discards refused, incomplete, and invalid responses. IDs identify unconfirmed suggestions.
 - `scripts/test_reconstruction.py` records through the existing `AudioSession.record` on the main thread, accepts a WAV, or reads a typed transcript. The diagnostic forwards only successful, non-simulated transcripts with text and displays both stage timings when available. It prints suggestions and clarification questions only in the terminal.
 
-## Phase 1 flow
+## Stage 4 keyboard-confirmed playback
 
-The later workflow will move through listening, transcription, reconstruction, private preview, and an explicit user decision. A deliberate confirmation tied to the active candidate permits one public delivery. Rejection, timeout, endpoint failure, and cancellation clear the candidate without delivery. The workflow returns to listening. Consented personalization uses confirmed speech only.
+- `core/workflow.py` owns the attempt UUID, the active Stage 3 candidate UUID, and the confirmation deadline. Recording, transcription, reconstruction, synthesis and playback run sequentially. The microphone stream closes before synthesis or playback starts.
+- `ai/synthesis.py` makes one text-only Realtime request per preview. It checks the completed response and generated transcript and returns 24 kHz mono audio in memory. The workflow makes one read-only clip and uses the same object for private playback and public delivery.
+- `audio/session.py` pins both explicit outputs to the attempt. Before each playback it checks the routes still resolve to the original distinct endpoint pair. It also probes the private output before speaker playback. Missing routes, callback errors, and cancellation stop the operation.
+- `interface/terminal.py` only accepts the current preview's code after playback completes. It discards other keys during processing and handles Escape as cancellation. The gate consumes the confirmation before opening the speakers. After rejection it previews the next candidate or shows a clarification. Expiry, dismissal, and failures clear the cache before returning to idle.
 
-Implement the gate in `core/` and keep the capture and playback layer independent of AI or gesture decisions. `ai/` holds transcription and reconstruction. `core/`, `vision/`, `personalization/`, and `interface/` are reserved for later stages.
+```mermaid
+stateDiagram-v2
+    [*] --> IDLE
+    IDLE --> RECORDING
+    RECORDING --> TRANSCRIBING
+    TRANSCRIBING --> RECONSTRUCTING
+    RECONSTRUCTING --> GENERATING_AUDIO
+    GENERATING_AUDIO --> PRIVATE_PLAYBACK
+    PRIVATE_PLAYBACK --> AWAITING_CONFIRMATION
+    AWAITING_CONFIRMATION --> PUBLIC_PLAYBACK: confirmation for active candidate
+    AWAITING_CONFIRMATION --> GENERATING_AUDIO: reject with another suggestion
+    AWAITING_CONFIRMATION --> CLARIFICATION_REQUIRED: reject last suggestion
+    AWAITING_CONFIRMATION --> IDLE: cancel or expire
+    TRANSCRIBING --> CLARIFICATION_REQUIRED: no usable speech
+    RECONSTRUCTING --> CLARIFICATION_REQUIRED: no candidate
+    PUBLIC_PLAYBACK --> IDLE
+    CLARIFICATION_REQUIRED --> IDLE
+    ERROR --> IDLE: clear error
+```
+
+A cancellation during processing returns to idle once the current operation closes. Errors go through `ERROR` with an empty candidate cache. Later stages can connect gesture input through the same decision gate and add consented personalization using confirmed examples.

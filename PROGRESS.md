@@ -186,6 +186,14 @@ Also check the following:
 - On 2026-11-27, all 52 tests passed on Windows with Python 3.11.18. The 13 Stage 3 tests cover fragmented, ordinary, ambiguous and conflicting input, names, numbers, times, negation, unintelligible input, request isolation, consent, error handling, and CLI timing. The tests use the real OpenAI SDK with simulated responses or mock the hardware and provider boundaries.
 - A local benchmark of 25 warm reconstructions using the SDK's mocked HTTP transport measured a 1.97 ms median (1.52–3.10 ms). Live API latency and reconstruction quality remain unmeasured. The endpoint listing found a WASAPI USB microphone, with AirPods visible only as listed-only entries. Live microphone-to-OpenAI verification remains pending because the session had no API key or selectable AirPods microphone.
 
+## Stage 4 — voice synthesis and keyboard-confirmed playback
+
+- Added `python main.py communicate` with explicit microphone, AirPods, and speaker selections. The workflow keeps capture on the main thread and handles recording, transcription, reconstruction, synthesis, private preview, confirmation, public delivery, clarification, and errors. Existing audio diagnostics and Stage 2 and Stage 3 adapters remain available.
+- Added consent-gated OpenAI Realtime synthesis. The default model is `gpt-realtime-2.1-mini` with the `marin` voice. Each candidate uses one text-only request. Before preview, NV1 verifies response completion and compares the provider's generated transcript with the candidate. Conservative transcript matching can require a retry when the provider formats the same speech differently. [OpenAI Realtime model reference](https://developers.openai.com/api/docs/models/gpt-realtime-2.1-mini)
+- The gate opens only after private playback completes. Each decision is bound to the active attempt and candidate and expires after a configurable window. Confirmed delivery uses the same read-only audio clip. Rejection, cancellation, expiry, and route failure remove the preview. A live transcription or reconstruction call already in flight can finish or time out before a cancelled attempt returns to idle.
+- On 2026-11-27, all 73 tests passed with Python 3.11.18 on Windows, including 21 new Stage 4 tests. Coverage includes the full workflow with mocked providers and hardware, out-of-order and repeated confirmations, rejected candidates, expiry, cancellation, private and public playback failures, and unavailable or changed endpoints. `pip check` passed.
+- Live endpoint discovery found separate WASAPI AirPods headphones and USB speakers. Both accepted 48 kHz stereo in native format probes without playing audio. The AirPods microphone appeared only as WDM-KS, and the application had no OpenAI API key. Live synthesis, audible routing, and the end-to-end AirPods microphone loop remain unverified. See the [Stage 4 hardware test](README.md#run-the-keyboard-confirmed-prototype-stage-4).
+
 ## Pending stages
 
-Stages 4–8 are pending. The Stage 1 physical check and the Stage 2 and Stage 3 live checks are pending user verification.
+Stages 5–8 are pending. Physical verification of the Stage 1–4 workflow remains pending.

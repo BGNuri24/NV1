@@ -180,3 +180,60 @@ class ReconstructionSettings:
                 else (values.get("SECOND_VOICE_RECONSTRUCTION_CONSENT") or "").strip().casefold() in _TRUE
             ),
         )
+
+
+DEFAULT_SYNTHESIS_MODEL = "gpt-realtime-2.1-mini"
+DEFAULT_SYNTHESIS_VOICE = "marin"
+SYNTHESIS_VOICES = ("alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "marin", "cedar")
+
+
+@dataclass(frozen=True, slots=True)
+class SynthesisSettings:
+    api_key: str | None = field(default=None, repr=False)
+    model: str = DEFAULT_SYNTHESIS_MODEL
+    voice: str = DEFAULT_SYNTHESIS_VOICE
+    speed: float = 1.0
+    timeout_seconds: float = 30.0
+    cloud_consent: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "api_key", (self.api_key or "").strip() or None)
+        object.__setattr__(self, "model", self.model.strip())
+        object.__setattr__(self, "voice", self.voice.strip().casefold())
+        if not self.model:
+            raise ValueError("Select an OpenAI Realtime model for speech synthesis.")
+        if self.voice not in SYNTHESIS_VOICES:
+            raise ValueError(f"Select a built-in synthetic voice: {', '.join(SYNTHESIS_VOICES)}.")
+        if not isfinite(self.speed) or not 0.25 <= self.speed <= 1.5:
+            raise ValueError("Synthetic voice speed must be between 0.25 and 1.5.")
+        if not isfinite(self.timeout_seconds) or not 1 <= self.timeout_seconds <= 300:
+            raise ValueError("Synthesis timeout must be between 1 and 300 seconds.")
+
+    @classmethod
+    def load(
+        cls,
+        *,
+        model: str | None = None,
+        voice: str | None = None,
+        speed: float | None = None,
+        timeout_seconds: float | None = None,
+        cloud_consent: bool | None = None,
+        env_file: Path = ENV_FILE,
+    ) -> "SynthesisSettings":
+        values = {**dotenv_values(env_file, interpolate=False), **os.environ}
+        configured_model = values.get("SECOND_VOICE_TTS_MODEL") or DEFAULT_SYNTHESIS_MODEL
+        configured_voice = values.get("SECOND_VOICE_TTS_VOICE") or DEFAULT_SYNTHESIS_VOICE
+        return cls(
+            api_key=values.get("OPENAI_API_KEY"),
+            model=model if model is not None else configured_model,
+            voice=voice if voice is not None else configured_voice,
+            speed=speed if speed is not None else float(values.get("SECOND_VOICE_TTS_SPEED") or "1.0"),
+            timeout_seconds=(
+                timeout_seconds if timeout_seconds is not None
+                else float(values.get("SECOND_VOICE_TTS_TIMEOUT") or "30")
+            ),
+            cloud_consent=(
+                cloud_consent if cloud_consent is not None
+                else (values.get("SECOND_VOICE_TTS_CONSENT") or "").strip().casefold() in _TRUE
+            ),
+        )

@@ -15,3 +15,7 @@ class AudioFormatError(AudioError):
 
 class AudioStreamError(AudioError):
     """The selected device could not complete a stream."""
+
+
+class AudioCancelled(AudioError):
+    """A cancellable audio stream was stopped by the user."""

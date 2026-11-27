@@ -1,6 +1,6 @@
 # NV1
 
-NV1 is a wearable assistive communication prototype for people with dysarthria, aphasia, and other speech difficulties, including after a stroke. Stage 1 checks microphone capture and audio routing. Stage 2 transcribes speech through OpenAI, and Stage 3 shows possible interpretations in the terminal.
+NV1 is a wearable assistive communication prototype for people with dysarthria, aphasia, and other speech difficulties, including after a stroke. The Stage 4 prototype records, transcribes, reconstructs, and privately previews a synthetic reading. A keyboard decision controls whether the same audio plays through the computer speakers.
 
 ## Run the hardware check
 
@@ -119,6 +119,34 @@ Try a fragmented request, an ordinary sentence, a request with two possible mean
 
 - With separate consent, the app sends the transcript text and any supplied language, confirmed context, vocabulary, speech examples, or recognizer uncertainty to OpenAI's `/v1/responses` endpoint. The terminal diagnostic supplies only transcript text and the recognizer's language setting. The reconstruction request carries no audio, uses `store=false`, and starts without provider-side conversation history. OpenAI's default abuse-monitoring retention can still apply. [OpenAI API data controls](https://developers.openai.com/api/docs/guides/your-data)
 - The app keeps reconstruction data in memory and displays it in the diagnostic terminal. Schema validation checks the response structure. A speaker still needs to check the meaning of each suggested sentence. The diagnostic has no playback command.
+
+## Run the keyboard-confirmed prototype (Stage 4)
+
+1. Open an interactive Windows PowerShell terminal in the project root. Install the dependencies and put your `OPENAI_API_KEY` in the git-ignored `.env`. See the [Stage 2 setup](#run-the-transcription-check-stage-2) if you need to create the file.
+2. Pair and connect the AirPods. Run the [Stage 1 hardware check](#run-the-hardware-check) and verify the separate earbud and speaker routes by listening. The prototype needs a **Windows WASAPI** AirPods input and output and a distinct Windows WASAPI speaker output. Copy the three exact names from the device list.
+
+```powershell
+$StagePython = '.\.venv311\Scripts\python.exe'
+& $StagePython -m pip install -r requirements.txt
+& $StagePython main.py list
+$AirPodsMic = Read-Host 'Paste the exact AirPods WASAPI input name'
+$AirPodsOut = Read-Host 'Paste the exact AirPods WASAPI output name'
+$ComputerOut = Read-Host 'Paste the exact computer speaker WASAPI output name'
+& $StagePython main.py communicate --input $AirPodsMic --private $AirPodsOut --public $ComputerOut --language en --cloud-consent --reconstruction-consent --tts-consent
+```
+
+3. Tell anyone who will hear the speakers that NV1 uses an AI-generated voice. Press **Enter** and speak a short, non-sensitive phrase during the five-second recording window. Wait for the preview to finish in your AirPods.
+4. Confirm the exact preview by typing the displayed command, such as **Y 1**, and pressing **Enter**. Verify the same speech plays once through the speakers, then confirm that the terminal returns to idle. The number changes with each preview.
+5. Record another phrase. Use the displayed **N** command, such as **N 2**, to reject the preview. Verify the speakers stay silent while NV1 privately plays the next candidate or shows a clarification. Try entering an older code after a new preview to verify it has no effect.
+6. Try **Escape** during a preview or while awaiting confirmation. Verify the attempt clears and the speakers stay silent. Let a separate confirmation window expire and check that its code is unusable. Disconnect the AirPods before a private preview and verify that NV1 reports a device error without playing the candidate on the speakers. Reconnect and restart NV1 to refresh the device list. Use **Q**, then **Enter**, to quit from idle.
+
+The default confirmation window is 30 seconds and starts after private playback completes. Use `--seconds` for a different recording duration or `--confirm-seconds` for more decision time. Escape stops playback in progress. If a transcription or reconstruction request is already in flight, NV1 discards its result when the request returns or times out.
+
+### Voice settings and data handling
+
+- The default is OpenAI's `gpt-realtime-2.1-mini` model with the built-in `marin` voice and speed `1.0`. Set `SECOND_VOICE_TTS_MODEL`, `SECOND_VOICE_TTS_VOICE`, `SECOND_VOICE_TTS_SPEED`, and `SECOND_VOICE_TTS_TIMEOUT` in `.env` or use the corresponding `--tts-*` options. For example, add `--tts-voice cedar --tts-speed 0.9`. [OpenAI model reference](https://developers.openai.com/api/docs/models/gpt-realtime-2.1-mini)
+- The three flags in the command separately authorize sending microphone audio for transcription, transcript text for reconstruction, and candidate text and voice settings for synthesis. You can also set `SECOND_VOICE_CLOUD_CONSENT`, `SECOND_VOICE_RECONSTRUCTION_CONSENT`, and `SECOND_VOICE_TTS_CONSENT` to `yes` in `.env`. Synthesis opens a fresh Realtime connection for each candidate and sends only the current candidate text and synthesis settings. OpenAI's default abuse-monitoring retention can apply. [OpenAI API data controls](https://developers.openai.com/api/docs/guides/your-data)
+- NV1 buffers the complete synthetic audio in memory and checks the generated transcript against the proposed sentence. A changed or incomplete reading ends the attempt. Minor formatting differences such as spoken numbers rendered as words can also cause a retry. Confirmation reuses the audio from the private preview. NV1 discards the clip on delivery, rejection, cancellation, expiry, or error.
 
 ## Bluetooth troubleshooting
 

@@ -1,0 +1,264 @@
+"""Own one communication attempt and the only application gate to public speech."""
+
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from enum import StrEnum, auto
+from math import isfinite
+from threading import Event, Lock
+from time import monotonic
+from typing import Protocol
+from uuid import UUID, uuid4
+
+from ai.reconstruction import ReconstructionError, ReconstructionInput, ReconstructionResult, Suggestion
+from ai.synthesis import SynthesisError, Synthesizer
+from ai.transcription import Transcriber, TranscriptionError
+from audio.errors import AudioError
+from audio.session import AudioSession, PlaybackRoutes, validate_record_seconds
+from audio.wav import AudioClip
+
+
+class State(StrEnum):
+    IDLE = auto()
+    RECORDING = auto()
+    TRANSCRIBING = auto()
+    RECONSTRUCTING = auto()
+    GENERATING_AUDIO = auto()
+    PRIVATE_PLAYBACK = auto()
+    AWAITING_CONFIRMATION = auto()
+    PUBLIC_PLAYBACK = auto()
+    CLARIFICATION_REQUIRED = auto()
+    ERROR = auto()
+
+
+class Decision(StrEnum):
+    CONFIRM = auto()
+    REJECT = auto()
+
+
+class Reconstructor(Protocol):
+    def reconstruct(self, utterance: ReconstructionInput) -> ReconstructionResult: ...
+
+
+@dataclass(frozen=True, slots=True)
+class Confirmation:
+    attempt_id: UUID
+    candidate_id: UUID
+    expires_at: float
+
+
+@dataclass(frozen=True, slots=True)
+class _Preview:
+    confirmation: Confirmation
+    routes: PlaybackRoutes
+    clip: AudioClip
+
+
+@dataclass(slots=True)
+class _Attempt:
+    id: UUID
+    stop: Event
+    remaining: deque[Suggestion] = field(default_factory=deque)
+    question: str | None = None
+
+
+class _AttemptCancelled(Exception):
+    pass
+
+
+class CommunicationWorkflow:
+    """Run audio on the calling thread. Decisions, cancellation, and state are lock-protected."""
+
+    def __init__(
+        self, audio: AudioSession, transcriber: Transcriber, reconstructor: Reconstructor, synthesizer: Synthesizer,
+        *, confirmation_seconds: float = 30, clock: Callable[[], float] = monotonic,
+    ) -> None:
+        if not isfinite(confirmation_seconds) or not 1 <= confirmation_seconds <= 300:
+            raise ValueError("Confirmation time must be between 1 and 300 seconds.")
+        self._audio = audio
+        self._transcriber = transcriber
+        self._reconstructor = reconstructor
+        self._synthesizer = synthesizer
+        self._confirmation_seconds = confirmation_seconds
+        self._clock = clock
+        self._lock = Lock()
+        self._state = State.IDLE
+        self._message = ""
+        self._attempt: _Attempt | None = None
+        self._preview: _Preview | None = None
+
+    @property
+    def state(self) -> State:
+        with self._lock:
+            return self._state
+
+    @property
+    def message(self) -> str:
+        with self._lock:
+            return self._message
+
+    @property
+    def pending_confirmation(self) -> Confirmation | None:
+        with self._lock:
+            preview = self._valid_preview_locked()
+            return preview.confirmation if preview is not None else None
+
+    def start(self, seconds: float, stop: Event | None = None) -> bool:
+        """Start one bounded recording from idle. Keep the calling thread on the audio stack."""
+        validate_record_seconds(seconds)
+        with self._lock:
+            if self._state is not State.IDLE:
+                return False
+            attempt = _Attempt(uuid4(), stop if stop is not None else Event())
+            self._attempt = attempt
+            self._state = State.RECORDING
+            self._message = ""
+        self._run(attempt, lambda: self._record_and_preview(attempt, seconds))
+        return True
+
+    def decide(self, confirmation: Confirmation, decision: Decision) -> bool:
+        """Consume a decision for the currently previewed candidate at most once."""
+        if decision is not Decision.CONFIRM and decision is not Decision.REJECT:
+            return False
+        with self._lock:
+            preview = self._valid_preview_locked()
+            if preview is None or confirmation != preview.confirmation:
+                return False
+            attempt = self._attempt
+            assert attempt is not None
+            self._preview = None
+            if decision is Decision.CONFIRM:
+                self._state = State.PUBLIC_PLAYBACK
+            elif attempt.remaining:
+                self._state = State.GENERATING_AUDIO
+            else:
+                self._finish_locked(State.CLARIFICATION_REQUIRED, attempt.question or "Please say that another way.")
+                return True
+
+        if decision is Decision.CONFIRM:
+            self._run(attempt, lambda: self._deliver(attempt, preview))
+        else:
+            routes = preview.routes
+            del preview
+            self._run(attempt, lambda: self._preview_next(attempt, routes))
+        return True
+
+    def cancel(self, attempt_id: UUID) -> bool:
+        with self._lock:
+            attempt = self._attempt
+            if attempt is None or attempt.id != attempt_id:
+                return False
+            attempt.stop.set()
+            if self._state is State.AWAITING_CONFIRMATION:
+                self._finish_locked(State.IDLE, "Cancelled.")
+            return True
+
+    def acknowledge(self) -> None:
+        with self._lock:
+            if self._state in (State.ERROR, State.CLARIFICATION_REQUIRED):
+                self._finish_locked(State.IDLE, "")
+
+    def _valid_preview_locked(self) -> _Preview | None:
+        if self._state is not State.AWAITING_CONFIRMATION or self._preview is None:
+            return None
+        assert self._attempt is not None
+        if self._attempt.stop.is_set():
+            self._finish_locked(State.IDLE, "Cancelled.")
+        elif self._clock() >= self._preview.confirmation.expires_at:
+            self._finish_locked(State.IDLE, "Confirmation expired.")
+        return self._preview
+
+    def _finish_locked(self, state: State, message: str) -> None:
+        self._preview = None
+        self._attempt = None
+        self._message = message
+        self._state = state
+
+    def _check_locked(self, attempt: _Attempt, expected: State) -> None:
+        if self._attempt is not attempt or attempt.stop.is_set():
+            raise _AttemptCancelled
+        if self._state is not expected:
+            raise RuntimeError("Unexpected workflow state.")
+
+    def _advance(self, attempt: _Attempt, expected: State, target: State) -> None:
+        with self._lock:
+            self._check_locked(attempt, expected)
+            self._state = target
+
+    def _run(self, attempt: _Attempt, operation: Callable[[], None]) -> None:
+        try:
+            operation()
+        except Exception as exc:
+            with self._lock:
+                if self._attempt is attempt:
+                    if attempt.stop.is_set() or isinstance(exc, _AttemptCancelled):
+                        self._finish_locked(State.IDLE, "Cancelled.")
+                    else:
+                        self._finish_locked(State.ERROR, self._error_message(exc))
+
+    def _error_message(self, exc: Exception) -> str:
+        if isinstance(exc, (AudioError, SynthesisError)):
+            return str(exc)
+        if isinstance(exc, TranscriptionError):
+            return "Transcription failed. Check your OpenAI access, settings, and connection."
+        if isinstance(exc, ReconstructionError):
+            return "Reconstruction failed. Check your OpenAI access, settings, and connection."
+        return f"The {self._state.value.replace('_', ' ')} step failed. Start a new recording to try again."
+
+    def _record_and_preview(self, attempt: _Attempt, seconds: float) -> None:
+        with self._lock:
+            self._check_locked(attempt, State.RECORDING)
+        routes = self._audio.output_routes()
+        if attempt.stop.is_set():
+            raise _AttemptCancelled
+        recording = self._audio.record_until(attempt.stop, seconds)
+        self._advance(attempt, State.RECORDING, State.TRANSCRIBING)
+        try:
+            transcript = self._transcriber.transcribe(recording)
+        finally:
+            del recording
+
+        if transcript.simulated or transcript.status != "transcribed" or not transcript.has_text:
+            with self._lock:
+                self._check_locked(attempt, State.TRANSCRIBING)
+                self._finish_locked(State.CLARIFICATION_REQUIRED, "No speech was recognized. Please try again.")
+            return
+
+        self._advance(attempt, State.TRANSCRIBING, State.RECONSTRUCTING)
+        result = self._reconstructor.reconstruct(
+            ReconstructionInput(original_transcript=transcript.text, language=transcript.language)
+        )
+        if result.original_transcript != transcript.text:
+            raise ReconstructionError("The reconstruction did not match the current transcript.")
+        with self._lock:
+            self._check_locked(attempt, State.RECONSTRUCTING)
+            if not result.suggestions:
+                self._finish_locked(State.CLARIFICATION_REQUIRED, result.clarification_question or "Please try again.")
+                return
+            attempt.remaining.extend(result.suggestions)
+            attempt.question = result.clarification_question
+            self._state = State.GENERATING_AUDIO
+        self._preview_next(attempt, routes)
+
+    def _preview_next(self, attempt: _Attempt, routes: PlaybackRoutes) -> None:
+        with self._lock:
+            self._check_locked(attempt, State.GENERATING_AUDIO)
+            suggestion = attempt.remaining.popleft()
+        synthesized = self._synthesizer.synthesize(suggestion.proposed_sentence, attempt.stop)
+        clip = AudioClip(synthesized.samples.copy(), synthesized.sample_rate)
+        clip.samples.setflags(write=False)
+        self._advance(attempt, State.GENERATING_AUDIO, State.PRIVATE_PLAYBACK)
+        self._audio.play_preview(routes, clip, attempt.stop)
+        with self._lock:
+            self._check_locked(attempt, State.PRIVATE_PLAYBACK)
+            confirmation = Confirmation(attempt.id, suggestion.id, self._clock() + self._confirmation_seconds)
+            self._preview = _Preview(confirmation, routes, clip)
+            self._state = State.AWAITING_CONFIRMATION
+
+    def _deliver(self, attempt: _Attempt, preview: _Preview) -> None:
+        with self._lock:
+            self._check_locked(attempt, State.PUBLIC_PLAYBACK)
+        self._audio._play_confirmed(preview.routes, preview.clip, attempt.stop)
+        with self._lock:
+            self._check_locked(attempt, State.PUBLIC_PLAYBACK)
+            self._finish_locked(State.IDLE, "Delivered.")
