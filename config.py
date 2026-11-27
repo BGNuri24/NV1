@@ -135,3 +135,48 @@ class TranscriptionSettings:
                 else (values.get("SECOND_VOICE_CLOUD_CONSENT") or "").strip().casefold() in _TRUE
             ),
         )
+
+
+DEFAULT_RECONSTRUCTION_MODEL = "gpt-6-luna"
+
+
+@dataclass(frozen=True, slots=True)
+class ReconstructionSettings:
+    """Independent cloud consent and configuration for sending text to reconstruction."""
+
+    api_key: str | None = field(default=None, repr=False)
+    model: str = DEFAULT_RECONSTRUCTION_MODEL
+    timeout_seconds: float = 30.0
+    cloud_consent: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "api_key", (self.api_key or "").strip() or None)
+        object.__setattr__(self, "model", self.model.strip())
+        if not self.model:
+            raise ValueError("Set a reconstruction model that supports Structured Outputs.")
+        if not isfinite(self.timeout_seconds) or not 1 <= self.timeout_seconds <= 300:
+            raise ValueError("Reconstruction timeout must be between 1 and 300 seconds.")
+
+    @classmethod
+    def load(
+        cls,
+        *,
+        model: str | None = None,
+        timeout_seconds: float | None = None,
+        cloud_consent: bool | None = None,
+        env_file: Path = ENV_FILE,
+    ) -> "ReconstructionSettings":
+        values = {**dotenv_values(env_file, interpolate=False), **os.environ}
+        configured_model = values.get("SECOND_VOICE_RECONSTRUCTION_MODEL") or DEFAULT_RECONSTRUCTION_MODEL
+        return cls(
+            api_key=values.get("OPENAI_API_KEY"),
+            model=model if model is not None else configured_model,
+            timeout_seconds=(
+                timeout_seconds if timeout_seconds is not None
+                else float(values.get("SECOND_VOICE_RECONSTRUCTION_TIMEOUT") or "30")
+            ),
+            cloud_consent=(
+                cloud_consent if cloud_consent is not None
+                else (values.get("SECOND_VOICE_RECONSTRUCTION_CONSENT") or "").strip().casefold() in _TRUE
+            ),
+        )

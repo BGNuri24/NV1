@@ -1,4 +1,4 @@
-# Second Voice AI engineering instructions
+# NV1 engineering instructions
 
 ## Mission and prototype constraints
 

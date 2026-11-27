@@ -1,4 +1,4 @@
-"""Entry point for Second Voice AI Stage 1."""
+"""Entry point for NV1 Stage 1."""
 
 from scripts.test_audio import main
 

@@ -28,7 +28,7 @@ def _add_transcription_options(parser: argparse.ArgumentParser) -> None:
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Second Voice AI Stage 2 transcription diagnostics")
+    parser = argparse.ArgumentParser(description="NV1 Stage 2 transcription diagnostics")
     sub = parser.add_subparsers(dest="command", required=True)
 
     live = sub.add_parser("live", help="Record with Enter to start and stop, then show the transcription.")

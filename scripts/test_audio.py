@@ -18,7 +18,7 @@ from config import AudioSettings
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Second Voice AI Stage 1 audio diagnostics")
+    parser = argparse.ArgumentParser(description="NV1 Stage 1 audio diagnostics")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("list", help="List detected devices and supported directions.")
 
