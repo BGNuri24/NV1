@@ -13,6 +13,171 @@ Implemented device listing, explicit WASAPI microphone and output selection, str
 - The user confirmed the AirPods worked in the Windows Sound test. With the AirPods connected, the project listed `Headset (AirPods Pro)` and `Headphones (AirPods Pro)` through WASAPI. Native format probes accepted 16 kHz mono capture and 48 kHz stereo playback.
 - Audible capture and playback through the project, PC speaker playback, repeated Bluetooth transitions, and physical disconnection still require the user-run hardware check in [README.md](README.md).
 
-## Pending stages and blocker
+## Stage 1 hardware gate status
 
-Stage 2 transcription and all later stages are pending. The gate is the user's confirmation that the three audio routes and the disconnection behavior work through the project on the physical setup.
+As of 2026-11-27, the Stage 1 physical check (audible capture and private playback, the speaker tone, repeated Bluetooth transitions, disconnection) is **not yet documented as passed**. Stage 2 was developed in parallel against mocks and the built-in PC microphone, so its AirPods verification depends on this check. Run the README Stage 1 steps first and record the result here.
+
+## Stage 2: speech recognition
+
+Branch `feature/stage-2-transcription`, developed on a second Windows 11 PC (build 26300, Python 3.11.9 in `.venv311`).
+
+### Implemented
+
+- **Manual recording:** press Enter to start, press Enter to stop, with an automatic stop at the 30 s limit. `AudioSession.record_until(stop, max_seconds)` captures until a `threading.Event` is set and reuses the Stage 1 stream lock, format negotiation, overflow and timeout detection, and the close-before-settle ordering.
+- **In-memory WAV:** `encode_wav(clip)` encodes PCM16 bytes for upload, so no temporary file is written.
+- **Transcription:** an OpenAI Transcriptions API adapter behind a `Transcriber` protocol. Every request has a timeout with no automatic retry, and latency is measured around the request.
+- **Settings and API key:** the model, language, timeout and prompt are configurable. The API key is read from `.env` or the environment and is excluded from `repr` and from error messages.
+- **Consent:** a configured key is refused unless cloud consent is given (`SECOND_VOICE_CLOUD_CONSENT=yes` or `--cloud-consent`).
+- **Empty audio:** a clip shorter than 0.3 s or with a peak below 0.001 is returned as `empty_audio` and is not uploaded. A blank API response becomes `no_speech`.
+- **Disfluencies:** a default verbatim prompt asks the model to keep fillers, repetitions, false starts and cut-off words. The output is not post-processed beyond stripping outer whitespace.
+- **Mock service:** `MockTranscriber` is used automatically when no key is set. Every result is marked `simulated` with empty text. It never invents a transcript, and the CLI prints setup instructions.
+- **Diagnostic:** `python -m scripts.test_transcription live|file` prints the returned transcript, status, model, language, audio length and latency.
+
+### Files
+
+- **Created:**
+  - `ai/__init__.py`
+  - `ai/transcription.py`
+  - `scripts/test_transcription.py`
+  - `tests/test_stage2_transcription.py`
+- **Modified (all additions; no existing signature changed):**
+  - `audio/session.py`: `record_until`, `_capture_until`
+  - `audio/wav.py`: `encode_wav`
+  - `config.py`: `TranscriptionSettings`, defaults
+  - `requirements.txt`, `.env.example`, `README.md`, `ARCHITECTURE.md`, `PROGRESS.md`
+
+### New dependency
+
+`openai==3.51.0`, released 2026-11-13. It is the newest release at least two weeks old, requires Python 3.10 or later, and brings in `httpx2`, `pydantic` and `anyio`. `pip check` passes.
+
+### Model choice, verified 2026-11-27
+
+The sources were OpenAI's [speech-to-text guide](https://developers.openai.com/api/docs/guides/speech-to-text) and [API reference](https://developers.openai.com/api/reference/resources/audio/subresources/transcriptions/methods/create).
+
+- The default is **`gpt-transcribe`**, which OpenAI recommends. It takes `languages=[code]` instead of `language`; the adapter sends the right field for each model.
+- `whisper-1`, `gpt-4o-transcribe`, `gpt-4o-mini-transcribe` and `gpt-4o-transcribe-diarize` are deprecated and shut down on **2027-02-26**. They still work through `SECOND_VOICE_TRANSCRIPTION_MODEL`.
+- The upload limit is 25 MB. The diagnostic records at most 30 s of mono audio, which is about 2.9 MB at 48 kHz.
+
+### Public interfaces
+
+```python
+# audio/session.py
+AudioSession.record_until(self, stop: threading.Event, max_seconds: float = 30) -> AudioClip
+# audio/wav.py
+encode_wav(clip: AudioClip) -> bytes
+# config.py
+TranscriptionSettings(api_key=None, model="gpt-transcribe", language=None, prompt=DEFAULT_TRANSCRIPTION_PROMPT,
+                      timeout_seconds=30.0, cloud_consent=False)
+TranscriptionSettings.load(*, model=None, language=None, timeout_seconds=None, cloud_consent=None,
+                           env_file=ENV_FILE) -> TranscriptionSettings
+# ai/transcription.py
+class Transcript: text, status, provider, model, language, audio_seconds, latency_seconds, simulated, detail; has_text
+    # status: "transcribed" | "no_speech" | "empty_audio" | "simulated"
+class Transcriber(Protocol): provider: str; def transcribe(self, clip: AudioClip) -> Transcript
+OpenAITranscriber(settings: TranscriptionSettings, client=None)   # raises TranscriptionConfigError without key/consent
+MockTranscriber(text: str = "", language: str | None = None)
+create_transcriber(settings: TranscriptionSettings) -> Transcriber   # mock when no key
+empty_audio_reason(clip: AudioClip) -> str | None
+TranscriptionError > TranscriptionConfigError | TranscriptionTimeoutError | TranscriptionServiceError
+```
+
+Environment variables:
+
+- `OPENAI_API_KEY`
+- `SECOND_VOICE_CLOUD_CONSENT`
+- `SECOND_VOICE_TRANSCRIPTION_MODEL`
+- `SECOND_VOICE_LANGUAGE`
+- `SECOND_VOICE_TRANSCRIPTION_TIMEOUT`
+- `SECOND_VOICE_TRANSCRIPTION_PROMPT`
+
+### Integration
+
+```python
+from threading import Event
+from ai.transcription import create_transcriber
+from audio.session import AudioSession
+from config import AudioSettings, TranscriptionSettings
+
+transcriber = create_transcriber(TranscriptionSettings.load())   # fail early on missing consent
+session = AudioSession(AudioSettings.load())
+clip = session.record(4.0)            # or session.record_until(stop_event) on the MAIN thread
+transcript = transcriber.transcribe(clip)
+if transcript.status == "transcribed" and not transcript.simulated:
+    ...  # hand transcript.text to Stage 3
+```
+
+- Open capture streams only on the main thread; see ARCHITECTURE.md.
+- Catch `TranscriptionError` and `AudioError` in the workflow. Treat `empty_audio`, `no_speech` and `simulated` as "nothing to reconstruct" and resume listening.
+
+### Automated tests
+
+`& .\.venv311\Scripts\python.exe -m unittest discover -s tests -v` ran **39 tests, all passing**: 17 from Stage 1, unchanged, and 22 new.
+
+The new tests cover:
+- in-memory PCM16 encoding
+- manual stop, automatic stop at the limit, stop before any audio, input overflow, and a device that never calls back
+- settings precedence, normalization and validation, and the API key's absence from `repr`
+- key and consent enforcement
+- verbatim disfluent text with no correction, WAV upload and latency
+- the language field for each model and the diarize model's lack of prompt support
+- empty audio not being uploaded, and a blank response becoming `no_speech`
+- seven provider error types mapped to messages without the key
+- the mock never fabricating text
+- the CLI: the mock banner, a manual cycle on the main thread, refusal before recording without consent, a timeout exit code, and a non-interactive terminal
+
+Recording, provider and terminal boundaries are mocked. No test calls the OpenAI API.
+
+### Hardware and API verification on this PC (2026-11-27)
+
+- The AirPods were **not connected** to this PC. Only `Speakers (Realtek(R) Audio)` and `Microphone Array (Realtek(R) Audio)` were listed.
+- **Built-in microphone, real streams, mock transcriber** (with Enter presses sent by a script):
+  - A fixed 2 s recording, a manual stop after about 2.4 s, and the 1 s automatic stop all captured the expected duration at 48 kHz. All three closed cleanly and exited with code 0.
+  - Stopping instantly produced a 0.01 s clip, reported as `empty_audio` (too short).
+  - The mic delivered pure digital silence (peak 0.000), which was correctly reported as `empty_audio` (silent). Check Windows **Privacy & security → Microphone → Let desktop apps access your microphone**, and the mic mute.
+- **Found and fixed:** WASAPI capture started from a worker thread failed with `PaErrorCode -9999` on this PC. That affected both `record` and `record_until`, while the main thread worked. Recording now stays on the main thread, and a regression test asserts it.
+- **Not yet verified:** a real OpenAI call (no key on this PC) and AirPods capture. No transcription quality results exist yet.
+
+### Physical verification protocol (user)
+
+Set the key and consent in `.env`, then run the following.
+
+```powershell
+$StagePython = '.\.venv311\Scripts\python.exe'
+& $StagePython -m scripts.test_audio list
+$AirPodsMic = Read-Host 'Paste the AirPods WASAPI input name'
+& $StagePython -m scripts.test_transcription live --input $AirPodsMic --language en --repeat 5
+```
+
+Speak one scenario per cycle and record what was said, what was printed, the status and the latency. **These are simulated speech difficulties by an unimpaired speaker.** They test the pipeline's behavior and are not evidence of accuracy for people with dysarthria, aphasia or post-stroke speech. Genuine impaired-speech testing requires consenting participants and has not been done.
+
+| # | Scenario (simulated) | Suggested utterance | Expected behavior | Result |
+| --- | --- | --- | --- | --- |
+| 1 | Ordinary speech | "Can I have a glass of water, please?" | `transcribed`, close to verbatim | pending |
+| 2 | Fragmented speech | "I want... the... go... shop" | Fragments kept, not completed into a full sentence | pending |
+| 3 | Repeated syllables | "I w- w- want the c- c- cup" | Repetitions or cut-offs kept where the model supports them | pending |
+| 4 | Long pauses | "Water" (pause 3 s) "please" (pause 3 s) "cold" | All words kept, no truncation at the pause | pending |
+| 5 | Empty recording | Press Enter twice quickly, then record about 3 s in silence | `empty_audio` (not uploaded) or `no_speech`; no invented text | pending |
+
+Also check the following:
+- Set `OPENAI_API_KEY=invalid` to see the 401 message.
+- Disconnect the network to see the connection or timeout message, and use `--timeout 1` to see a timeout.
+- Remove the consent setting to confirm the key is refused before recording.
+
+### Known limitations
+
+- **Peak-only silence check:** background noise without speech passes it and is uploaded. The model may then return no text or, rarely, hallucinated text. The prompt can also leak into the output on near-silent audio. Watch for this in scenario 5.
+- **Disfluencies:** preserving them depends on the model and isn't guaranteed. `gpt-transcribe` may still smooth repetitions; compare with `--model gpt-4o-transcribe` while it is available.
+- **No streaming and no voice-activity detection:** a whole utterance is uploaded after the stop, so latency includes the upload. `chunking_strategy` and `include=["logprobs"]` (supported only on gpt-4o models) are unused.
+- **Stop key:** after the automatic stop at 30 s, the user must still press Enter to continue, because console input cannot be cancelled.
+- **Bluetooth headset profile:** AirPods capture uses the headset profile, which may have lower fidelity than the built-in mic.
+
+### For Stage 3 (intent reconstruction)
+
+- **Input:** `Transcript.text` is raw ASR output and may contain fillers, repetitions and fragments by design. Keep it alongside, never overwritten by, the proposed sentence.
+- **Statuses:** reconstruct only when `status == "transcribed"` and `simulated is False`. Use `latency_seconds` and `audio_seconds` for the latency budget.
+- **Uploads:** recordings are uploaded only after consent. Sending transcripts to an LLM is a separate cloud operation, and its consent and data handling must be documented likewise.
+- **Logging:** do not log transcripts or proposed sentences, only technical metadata such as status, model and timings.
+
+## Pending stages
+
+Stage 3 and later are not started. The Stage 1 physical check and the Stage 2 table above are pending user verification.

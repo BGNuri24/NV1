@@ -1,6 +1,6 @@
 # Second Voice AI
 
-Second Voice AI is a wearable assistive communication prototype for people with dysarthria, aphasia, and other speech difficulties, including after a stroke. Stage 1 provides a local audio diagnostic for AirPods microphone capture, AirPods private playback, and a computer speaker test.
+Second Voice AI is a wearable assistive communication prototype for people with dysarthria, aphasia, and other speech difficulties, including after a stroke. Stage 1 provides a local audio diagnostic for AirPods microphone capture, AirPods private playback, and a computer speaker test. Stage 2 adds speech transcription through the OpenAI API, with a terminal diagnostic.
 
 ## Run the hardware check
 
@@ -50,6 +50,50 @@ Recordings stay in memory by default. For an optional local PCM16 WAV, add `--sa
 ```
 
 To reuse selections, copy `.env.example` to `.env` and set the three device names. Command arguments override process environment variables, which override `.env`. Run `& $StagePython main.py --help` for the same CLI through the project entry point.
+
+## Run the transcription check (Stage 2)
+
+Stage 2 records one utterance at a time and prints the raw transcription returned by OpenAI. It does not correct or interpret the text. Run `pip install -r requirements.txt` again after pulling to add the `openai` package.
+
+1. **Configure API access.** Create an API key at <https://platform.openai.com/api-keys>; the account needs billing enabled. Copy `.env.example` to `.env` and set `OPENAI_API_KEY`. `.env` is git-ignored. Without a key the diagnostic still records, but it uses a mock service that prints `SIMULATED RESULT` and never shows a transcript.
+2. **Give consent to cloud processing** by setting `SECOND_VOICE_CLOUD_CONSENT=yes` in `.env` or adding `--cloud-consent` to each command. Without it, a configured key is refused before any recording starts. See [Transcription data handling](#transcription-data-handling).
+3. **Record with manual controls.** Press Enter to start, speak, and press Enter to stop. Recording stops automatically after 30 s. `--repeat 5` runs five cycles.
+
+```powershell
+& $StagePython -m scripts.test_transcription live --input $AirPodsMic --language en --cloud-consent --repeat 5
+```
+
+Each cycle prints the capture length and peak level, then `Transcript: "..."`, the status, the model, the audio duration, and the API latency. The latency is the upload-and-response round trip. Statuses:
+
+| Status | Meaning |
+| --- | --- |
+| `transcribed` | OpenAI returned text. It is shown exactly as returned. |
+| `no_speech` | The audio was uploaded and OpenAI returned no text. |
+| `empty_audio` | The recording was shorter than 0.3 s or silent (peak below 0.001), so it was not uploaded. |
+| `simulated` | No API key is configured. The mock was used and nothing was transcribed. |
+
+Other options:
+
+- `--seconds 5` records a fixed length after Enter.
+- `--language auto` (or a blank `SECOND_VOICE_LANGUAGE`) lets the model detect the language.
+- `--model` overrides `SECOND_VOICE_TRANSCRIPTION_MODEL`.
+- `--timeout` sets the API timeout. The default is 30 s, with no automatic retry.
+- `--save .\sample.wav` exports a single-cycle recording.
+
+To re-run a saved or prepared WAV without recording, use the following command.
+
+```powershell
+& $StagePython -m scripts.test_transcription file .\sample.wav --language en --cloud-consent
+```
+
+If you run the diagnostic outside an interactive terminal (for example with stdin closed), it exits with code `1`. API, network, timeout and audio failures also exit with `1` and print a message without the key.
+
+### Transcription data handling
+
+- **What leaves the machine:** each recording that passes the empty-audio check is encoded in memory as a 16-bit PCM WAV and sent over HTTPS to OpenAI's `/v1/audio/transcriptions` endpoint, along with the model name, the optional language code, and the fixed verbatim-style prompt in `config.py`. Nothing is uploaded without the API key and consent.
+- **Why:** to turn the speech into text for the later reconstruction stage.
+- **OpenAI's handling:** according to [OpenAI's data controls](https://developers.openai.com/api/docs/guides/your-data) (checked 2026-11-27), API data is not used for training unless the organization opts in. For `/v1/audio/transcriptions`, OpenAI lists no abuse-monitoring retention and no application-state retention, and the endpoint is eligible for zero data retention.
+- **Locally:** recordings and transcripts stay in memory and are discarded when the process ends. They are printed to the terminal but never logged or written to disk. A WAV is written only when you pass `--save`.
 
 ## Bluetooth troubleshooting
 

@@ -1,5 +1,6 @@
 """In-memory audio and explicit local WAV import/export."""
 
+import io
 from dataclasses import dataclass
 from math import gcd
 from pathlib import Path
@@ -63,3 +64,13 @@ def write_wav(path: Path, clip: AudioClip) -> None:
         raise AudioFormatError(f"WAV export already exists. Choose another filename: {path}") from exc
     except (OSError, sf.SoundFileError) as exc:
         raise AudioFormatError(f"Could not write WAV file {path}: {exc}") from exc
+
+
+def encode_wav(clip: AudioClip) -> bytes:
+    """Encode a clip as PCM16 WAV bytes in memory, for upload without touching the disk."""
+    buffer = io.BytesIO()
+    try:
+        sf.write(buffer, clip.samples, clip.sample_rate, format="WAV", subtype="PCM_16")
+    except sf.SoundFileError as exc:
+        raise AudioFormatError(f"Could not encode the recording as WAV: {exc}") from exc
+    return buffer.getvalue()
