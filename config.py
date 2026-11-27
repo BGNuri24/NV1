@@ -1,7 +1,8 @@
-"""Local Stage 1 configuration. The CLI can override each device independently."""
+"""Local configuration. CLI arguments override process environment variables, which override `.env`."""
 
 import os
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
 from math import isfinite
 from pathlib import Path
 
@@ -64,5 +65,73 @@ class AudioSettings:
             settle_seconds=(
                 settle_seconds if settle_seconds is not None
                 else float(values.get("SECOND_VOICE_SETTLE_SECONDS") or "0.8")
+            ),
+        )
+
+
+DEFAULT_TRANSCRIPTION_MODEL = "gpt-transcribe"
+# Steers the model toward a verbatim transcript instead of a cleaned-up one. Fragments, fillers and
+# repetitions carry meaning for impaired speech; interpretation belongs to the reconstruction stage.
+DEFAULT_TRANSCRIPTION_PROMPT = (
+    "Verbatim transcript of a speaker who may have a speech impairment. Keep every word exactly as "
+    "spoken, including fillers, repeated words and syllables, false starts and cut-off words. "
+    "Do not correct grammar or complete unfinished sentences. Um, I- I w- want, uh... the, the cup."
+)
+_LANGUAGE_CODE = re.compile(r"[a-z]{2}")
+_TRUE = {"1", "true", "yes", "y", "on"}
+
+
+def validate_timeout_seconds(seconds: float) -> float:
+    if not isfinite(seconds) or not 1 <= seconds <= 300:
+        raise ValueError("Transcription timeout must be between 1 and 300 seconds.")
+    return seconds
+
+
+@dataclass(frozen=True, slots=True)
+class TranscriptionSettings:
+    """Speech-to-text settings. The API key is excluded from repr so it never reaches logs or tracebacks."""
+
+    api_key: str | None = field(default=None, repr=False)
+    model: str = DEFAULT_TRANSCRIPTION_MODEL
+    language: str | None = None
+    prompt: str = DEFAULT_TRANSCRIPTION_PROMPT
+    timeout_seconds: float = 30.0
+    cloud_consent: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "api_key", (self.api_key or "").strip() or None)
+        object.__setattr__(self, "model", self.model.strip())
+        if not self.model:
+            raise ValueError("Set a transcription model, for example gpt-transcribe.")
+        language = (self.language or "").strip().casefold()
+        language = None if language in ("", "auto") else language
+        if language is not None and not _LANGUAGE_CODE.fullmatch(language):
+            raise ValueError("Language must be a two-letter ISO-639-1 code such as en, or auto for detection.")
+        object.__setattr__(self, "language", language)
+        validate_timeout_seconds(self.timeout_seconds)
+
+    @classmethod
+    def load(
+        cls,
+        *,
+        model: str | None = None,
+        language: str | None = None,
+        timeout_seconds: float | None = None,
+        cloud_consent: bool | None = None,
+        env_file: Path = ENV_FILE,
+    ) -> "TranscriptionSettings":
+        values = {**dotenv_values(env_file, interpolate=False), **os.environ}
+        return cls(
+            api_key=values.get("OPENAI_API_KEY"),
+            model=model or values.get("SECOND_VOICE_TRANSCRIPTION_MODEL") or DEFAULT_TRANSCRIPTION_MODEL,
+            language=language if language is not None else values.get("SECOND_VOICE_LANGUAGE"),
+            prompt=(values.get("SECOND_VOICE_TRANSCRIPTION_PROMPT") or "").strip() or DEFAULT_TRANSCRIPTION_PROMPT,
+            timeout_seconds=(
+                timeout_seconds if timeout_seconds is not None
+                else float(values.get("SECOND_VOICE_TRANSCRIPTION_TIMEOUT") or "30")
+            ),
+            cloud_consent=(
+                cloud_consent if cloud_consent is not None
+                else (values.get("SECOND_VOICE_CLOUD_CONSENT") or "").strip().casefold() in _TRUE
             ),
         )

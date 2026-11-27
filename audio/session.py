@@ -3,7 +3,7 @@
 from contextlib import closing
 from math import isfinite
 from threading import Event, Lock
-from time import sleep
+from time import monotonic, sleep
 
 import numpy as np
 import sounddevice as sd
@@ -83,6 +83,61 @@ def _exchange_frames(
         )
 
 
+def _capture_until(
+    device: Device, stream_format: StreamFormat, samples: NDArray[np.float32], stop: Event
+) -> int:
+    """Capture into ``samples`` until ``stop`` is set or the buffer is full. Returns the frame count."""
+    finished = Event()
+    position = 0
+    status_error = ""
+
+    def callback(data, frames, _time, status):
+        nonlocal position, status_error
+        if status.input_overflow:
+            status_error = str(status)
+            raise sd.CallbackAbort
+        count = min(frames, len(samples) - position)
+        samples[position : position + count] = data[:count]
+        position += count
+        if position == len(samples) or stop.is_set():
+            raise sd.CallbackStop
+
+    try:
+        stream = sd.InputStream(
+            device=device.index,
+            samplerate=stream_format.sample_rate,
+            channels=stream_format.channels,
+            dtype="float32",
+            latency="high",
+            callback=callback,
+            finished_callback=finished.set,
+        )
+        with closing(stream):
+            stream.start()
+            grace = max(3.0, 2 * stream.latency)
+            deadline = monotonic() + len(samples) / stream_format.sample_rate + grace
+            while not finished.wait(0.05):
+                if stop.is_set():
+                    # Callbacks stop the stream on their next block; a silent device never calls back.
+                    deadline = min(deadline, monotonic() + grace)
+                if monotonic() > deadline:
+                    stream.abort()
+                    status_error = "timed out waiting for the device"
+                    break
+    except sd.PortAudioError as exc:
+        raise AudioStreamError(
+            f"Recording failed on {device.label}. PortAudio reported {exc}. "
+            "Check the connection, close any apps using the headset and rerun the list command."
+        ) from exc
+
+    if status_error:
+        raise AudioStreamError(
+            f"Recording incomplete on {device.label} ({status_error}). "
+            "Check whether the device disconnected, reconnect it and rerun the list command."
+        )
+    return position
+
+
 def _tone(frequency: int) -> AudioClip:
     rate = 48_000
     samples = 0.12 * np.sin(2 * np.pi * frequency * np.arange(rate * 2 // 5) / rate)
@@ -117,6 +172,22 @@ class AudioSession:
             # Hold the lock during the profile transition, after the stream has closed.
             sleep(self.settings.settle_seconds)
         return AudioClip(samples.mean(axis=1, keepdims=True), stream_format.sample_rate)
+
+    def record_until(self, stop: Event, max_seconds: float = MAX_RECORD_SECONDS) -> AudioClip:
+        """Record until another thread sets ``stop`` or ``max_seconds`` elapse (manual start/stop)."""
+        validate_record_seconds(max_seconds)
+        with _stream_lock:
+            device = self.microphone()
+            stream_format = negotiate_format(device, "input", self.settings.sample_rate)
+            samples = np.empty(
+                (round(max_seconds * stream_format.sample_rate), stream_format.channels), dtype=np.float32
+            )
+            frames = _capture_until(device, stream_format, samples, stop)
+            # Hold the lock during the profile transition, after the stream has closed.
+            sleep(self.settings.settle_seconds)
+        if not frames:
+            raise AudioStreamError("The recording stopped before any audio was captured. Record for longer.")
+        return AudioClip(samples[:frames].mean(axis=1, keepdims=True), stream_format.sample_rate)
 
     def play_private(self, clip: AudioClip) -> None:
         with _stream_lock:

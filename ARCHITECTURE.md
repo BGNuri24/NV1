@@ -20,8 +20,30 @@ flowchart LR
 - Capture produces a mono NumPy buffer. The input stream closes before the configured profile delay starts. Playback adapts the clip to the selected endpoint with polyphase resampling where needed. SoundDevice callbacks signal completion. Open errors, buffer faults, premature stops, and callback timeouts end the operation. Reconnect and restart the diagnostic to refresh PortAudio's endpoint list.
 - `audio/wav.py` handles mono and stereo in-memory clips and PCM16 WAV export. Each recording stays in memory unless explicitly exported. The public diagnostic accepts only the fixed tone.
 
+## Stage 2 transcription path
+
+```mermaid
+flowchart LR
+    Enter["Enter to start / stop"] --> Stop["stop Event"]
+    Stop --> Capture["AudioSession.record_until (main thread)"]
+    Capture --> Clip["Mono AudioClip in memory"]
+    Clip --> Gate{"Empty audio check"}
+    Gate -- "too short or silent" --> Empty["Transcript empty_audio, not uploaded"]
+    Gate -- speech --> Encode["encode_wav: PCM16 bytes in memory"]
+    Encode --> Adapter["ai.transcription Transcriber"]
+    Adapter -- "key + consent" --> OpenAI["OpenAI /v1/audio/transcriptions"]
+    Adapter -- "no key" --> Mock["MockTranscriber: simulated, no text"]
+    OpenAI --> Transcript["Transcript: verbatim text, status, latency"]
+```
+
+- `ai/transcription.py` defines the `Transcriber` protocol (`transcribe(clip) -> Transcript`), `OpenAITranscriber`, `MockTranscriber`, and `create_transcriber(settings)`. Callers depend on the protocol, so the provider can be replaced and tests can inject a fake client.
+- `Transcript.text` is the provider's raw output with only the outer whitespace stripped. It is never the user's confirmed intent. Reconstruction must keep it separate from any proposed sentence.
+- Errors are `TranscriptionError` subclasses: config errors (key, consent, model access), timeout errors, and service errors (network, rate limit, HTTP). Messages never include the API key.
+- `TranscriptionSettings` in `config.py` follows the `AudioSettings` precedence: arguments, then the process environment, then `.env`.
+- Capture streams must be opened on the main thread. On the test PC, WASAPI input streams started from a worker thread failed with PortAudio host error -9999. Background threads may only wait for input and set the stop `Event`.
+
 ## Phase 1 flow
 
 The later workflow will move through listening, transcription, reconstruction, private preview, and an explicit user decision. A deliberate confirmation tied to the active candidate permits one public delivery. Rejection, timeout, endpoint failure, and cancellation clear the candidate without delivery. The workflow returns to listening. Consented personalization uses confirmed speech only.
 
-Implement the gate in `core/` and keep the capture and playback layer independent of AI or gesture decisions. `ai/`, `core/`, `vision/`, `personalization/`, and `interface/` are reserved for later stages.
+Implement the gate in `core/` and keep the capture and playback layer independent of AI or gesture decisions. `ai/` holds Stage 2 transcription; `core/`, `vision/`, `personalization/`, and `interface/` are reserved for later stages.
