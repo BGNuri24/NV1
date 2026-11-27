@@ -1,4 +1,4 @@
-# Second Voice AI architecture
+# NV1 architecture
 
 ## Stage 1 audio paths
 
@@ -42,8 +42,15 @@ flowchart LR
 - `TranscriptionSettings` in `config.py` follows the `AudioSettings` precedence: arguments, then the process environment, then `.env`.
 - Capture streams must be opened on the main thread. On the test PC, WASAPI input streams started from a worker thread failed with PortAudio host error -9999. Background threads may only wait for input and set the stop `Event`.
 
+## Stage 3 intent reconstruction
+
+- `ai/reconstruction.py` accepts `ReconstructionInput` with the original transcript, optional language, recent confirmed conversation, personal vocabulary, confirmed fragment-to-sentence examples, and optional ASR spans or token log probabilities. The caller selects relevant, permitted context. The current Stage 2 adapter supplies text and language.
+- `OpenAIReconstructor.reconstruct(input) -> ReconstructionResult` sends one stateless Responses API request with separate reconstruction consent. It puts the rules in the API instructions and supplies every input field as untrusted JSON data. OpenAI Structured Outputs and Pydantic validate the provider's response. NV1 attaches the unchanged source transcript and generates a UUID for each suggestion.
+- The result has `original_transcript`, zero to three distinct `suggestions` with `id` and `proposed_sentence`, `clarification_required`, and `clarification_question`. The adapter requests clarification locally if an output changes explicit numeric literals or adds or removes a recognized negation marker when the input language is English. It discards refused, incomplete, and invalid responses. IDs identify unconfirmed suggestions.
+- `scripts/test_reconstruction.py` records through the existing `AudioSession.record` on the main thread, accepts a WAV, or reads a typed transcript. The diagnostic forwards only successful, non-simulated transcripts with text and displays both stage timings when available. It prints suggestions and clarification questions only in the terminal.
+
 ## Phase 1 flow
 
 The later workflow will move through listening, transcription, reconstruction, private preview, and an explicit user decision. A deliberate confirmation tied to the active candidate permits one public delivery. Rejection, timeout, endpoint failure, and cancellation clear the candidate without delivery. The workflow returns to listening. Consented personalization uses confirmed speech only.
 
-Implement the gate in `core/` and keep the capture and playback layer independent of AI or gesture decisions. `ai/` holds Stage 2 transcription; `core/`, `vision/`, `personalization/`, and `interface/` are reserved for later stages.
+Implement the gate in `core/` and keep the capture and playback layer independent of AI or gesture decisions. `ai/` holds transcription and reconstruction. `core/`, `vision/`, `personalization/`, and `interface/` are reserved for later stages.

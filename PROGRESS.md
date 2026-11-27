@@ -1,4 +1,4 @@
-# Second Voice AI progress
+# NV1 progress
 
 ## Stage 1
 
@@ -178,6 +178,14 @@ Also check the following:
 - **Uploads:** recordings are uploaded only after consent. Sending transcripts to an LLM is a separate cloud operation, and its consent and data handling must be documented likewise.
 - **Logging:** do not log transcripts or proposed sentences, only technical metadata such as status, model and timings.
 
+## Stage 3 — intelligent speech reconstruction
+
+- `ai/reconstruction.py` adds a consent-gated OpenAI Responses adapter with Pydantic validation. It keeps the source transcript intact and returns up to three unconfirmed interpretations with local UUIDs or a clarification question. It accepts optional confirmed conversation, vocabulary, confirmed patterns, and ASR uncertainty supplied by the caller. Stage 2 currently supplies text and language.
+- The adapter handles malformed, refused, and incomplete responses, and requests clarification if a suggestion changes explicit numeric literals or adds or removes a recognized English negation marker. The model handles meaning and context. Its interpretation quality still needs live evaluation.
+- `scripts/test_reconstruction.py` provides microphone, WAV, and typed transcript modes. Microphone capture runs on the main thread using the existing Stage 1 session. The CLI reports transcription time and reconstruction time separately. See the [Stage 3 testing steps](README.md#run-the-microphone-to-reconstruction-check-stage-3).
+- On 2026-11-27, all 52 tests passed on Windows with Python 3.11.18. The 13 Stage 3 tests cover fragmented, ordinary, ambiguous and conflicting input, names, numbers, times, negation, unintelligible input, request isolation, consent, error handling, and CLI timing. The tests use the real OpenAI SDK with simulated responses or mock the hardware and provider boundaries.
+- A local benchmark of 25 warm reconstructions using the SDK's mocked HTTP transport measured a 1.97 ms median (1.52–3.10 ms). Live API latency and reconstruction quality remain unmeasured. The endpoint listing found a WASAPI USB microphone, with AirPods visible only as listed-only entries. Live microphone-to-OpenAI verification remains pending because the session had no API key or selectable AirPods microphone.
+
 ## Pending stages
 
-Stage 3 and later are not started. The Stage 1 physical check and the Stage 2 table above are pending user verification.
+Stages 4–8 are pending. The Stage 1 physical check and the Stage 2 and Stage 3 live checks are pending user verification.

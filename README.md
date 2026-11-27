@@ -1,6 +1,6 @@
-# Second Voice AI
+# NV1
 
-Second Voice AI is a wearable assistive communication prototype for people with dysarthria, aphasia, and other speech difficulties, including after a stroke. Stage 1 provides a local audio diagnostic for AirPods microphone capture, AirPods private playback, and a computer speaker test. Stage 2 adds speech transcription through the OpenAI API, with a terminal diagnostic.
+NV1 is a wearable assistive communication prototype for people with dysarthria, aphasia, and other speech difficulties, including after a stroke. Stage 1 checks microphone capture and audio routing. Stage 2 transcribes speech through OpenAI, and Stage 3 shows possible interpretations in the terminal.
 
 ## Run the hardware check
 
@@ -94,6 +94,31 @@ If you run the diagnostic outside an interactive terminal (for example with stdi
 - **Why:** to turn the speech into text for the later reconstruction stage.
 - **OpenAI's handling:** according to [OpenAI's data controls](https://developers.openai.com/api/docs/guides/your-data) (checked 2026-11-27), API data is not used for training unless the organization opts in. For `/v1/audio/transcriptions`, OpenAI lists no abuse-monitoring retention and no application-state retention, and the endpoint is eligible for zero data retention.
 - **Locally:** recordings and transcripts stay in memory and are discarded when the process ends. They are printed to the terminal but never logged or written to disk. A WAV is written only when you pass `--save`.
+
+## Run the microphone-to-reconstruction check (Stage 3)
+
+Use non-sensitive test speech. Run the [Stage 1 hardware check](#run-the-hardware-check) to verify the AirPods and identify the exact WASAPI microphone name. Install the current dependencies and set `OPENAI_API_KEY` in your git-ignored `.env`.
+
+```powershell
+$StagePython = '.\.venv311\Scripts\python.exe'
+& $StagePython -m pip install -r requirements.txt
+& $StagePython -m scripts.test_audio list
+$AirPodsMic = Read-Host 'Paste the AirPods WASAPI input name'
+& $StagePython -m scripts.test_reconstruction live --input $AirPodsMic --language en --seconds 5 --repeat 8 --cloud-consent --reconstruction-consent
+```
+
+Press Enter to record each clip. The terminal shows the raw transcript, zero to three **unconfirmed** interpretations, any clarification question, and separate transcription and reconstruction timings. Reconstruction latency includes the API request, parsing, and local checks. Blank, silent, and simulated transcriptions skip reconstruction.
+
+- To test from a non-sensitive WAV you already have, use `file .\sample.wav` in place of `live --input $AirPodsMic --seconds 5 --repeat 8`.
+- To isolate reconstruction from transcription, run `& $StagePython -m scripts.test_reconstruction text --reconstruction-consent` and type a test transcript at the prompt.
+- In `.env`, `SECOND_VOICE_CLOUD_CONSENT=yes` permits the audio upload and `SECOND_VOICE_RECONSTRUCTION_CONSENT=yes` permits sending the transcript and any supplied context. Each CLI flag grants consent for that run. `--model` and `--timeout` override `SECOND_VOICE_RECONSTRUCTION_MODEL` and `SECOND_VOICE_RECONSTRUCTION_TIMEOUT`. The default is `gpt-6-luna` with a 30-second timeout. [OpenAI GPT-6 Luna model reference](https://developers.openai.com/api/docs/models/gpt-6-luna)
+
+Try a fragmented request, an ordinary sentence, a request with two possible meanings, a name, a quantity with a time, a negation, a self-correction with conflicting meanings, and an unintelligible utterance. Check that clear sentences stay unchanged, details and tone carry through, and unresolved conflicts or unintelligible input prompt clarification. Compare the raw transcript with the output so you can distinguish a recognition error from a reconstruction error. Record the timing and pass or fail for each case without saving personal speech.
+
+### Reconstruction data handling
+
+- With separate consent, the app sends the transcript text and any supplied language, confirmed context, vocabulary, speech examples, or recognizer uncertainty to OpenAI's `/v1/responses` endpoint. The terminal diagnostic supplies only transcript text and the recognizer's language setting. The reconstruction request carries no audio, uses `store=false`, and starts without provider-side conversation history. OpenAI's default abuse-monitoring retention can still apply. [OpenAI API data controls](https://developers.openai.com/api/docs/guides/your-data)
+- The app keeps reconstruction data in memory and displays it in the diagnostic terminal. Schema validation checks the response structure. A speaker still needs to check the meaning of each suggested sentence. The diagnostic has no playback command.
 
 ## Bluetooth troubleshooting
 
