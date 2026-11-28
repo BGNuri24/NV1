@@ -2,7 +2,7 @@ import io
 import unittest
 from contextlib import nullcontext, redirect_stdout
 from dataclasses import replace
-from math import cos, radians, sin
+from math import cos, pi, radians, sin
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -35,6 +35,27 @@ def detect(poses, sensitivity=1.0):
 
 
 class GestureTests(unittest.TestCase):
+    def test_airpods_single_smooth_nod_allows_either_axis_sign_and_different_paces(self):
+        for direction, steps in [(-1, 13), (1, 24)]:
+            with self.subTest(direction=direction, steps=steps):
+                tracker = AirPodsGestureTracker(1.0)
+                nod = [Pose(12 * direction * sin(pi * i / steps), 2 * sin(pi * i / steps), 0)
+                       for i in range(steps + 1)]
+                trace = [CENTER] * 12 + nod + [CENTER] * 12
+                decisions = [event for i, pose in enumerate(trace)
+                             if (event := tracker.update(i * 0.04, pose)) is not None]
+                self.assertEqual(decisions, [Gesture.NOD])
+
+    def test_airpods_shake_allows_either_side_and_an_uneven_sweep(self):
+        for direction in (-1, 1):
+            with self.subTest(direction=direction):
+                tracker = AirPodsGestureTracker(1.0)
+                motion = [0, 4, 8, 13, 15, 16, 14, 12, 8, 5, 0, -4, -6, -7, -7]
+                trace = [CENTER] * 12 + [Pose(0, direction * yaw, 0) for yaw in motion]
+                decisions = [event for i, pose in enumerate(trace)
+                             if (event := tracker.update(i * 0.04, pose)) is not None]
+                self.assertEqual(decisions, [Gesture.SHAKE])
+
     def test_airpods_resting_offset_and_single_tilt_cannot_confirm(self):
         tracker = AirPodsGestureTracker(1.0)
         rest = Pose(16, -9, 4)

@@ -14,6 +14,8 @@ from vision.airpods_motion import CalibratedAirPodsMotion, MotionSample
 from vision.gestures import AirPodsGestureTracker, Pose
 
 NOD = ((0.8, 0, 0), (0.3, 16, 0), (0.3, -12, 0), (0.8, 0, 0))
+NATURAL_NOD = ((0.8, 0, 0), (0.1, 4, 0), (0.1, 10, 0), (0.1, 14, 0),
+               (0.1, 10, 0), (0.1, 4, 0), (0.35, 0, 0))
 SHAKE = ((0.8, 0, 0), (0.3, 0, 20), (0.3, 0, -16), (0.8, 0, 0))
 
 
@@ -79,6 +81,10 @@ class DelayedAirPodsDecisionTests(unittest.TestCase):
     def test_delayed_shake_rejects_the_pending_preview(self):
         preview = review(SHAKE, 0.2)
         self.assertEqual(preview.decisions, [(preview.token, Decision.REJECT)])
+
+    def test_delayed_single_nod_confirms_without_an_overshoot(self):
+        preview = review(NATURAL_NOD, 0.35)
+        self.assertEqual(preview.decisions, [(preview.token, Decision.CONFIRM)])
 
     def test_a_discarded_gesture_leaves_the_preview_open_for_the_next_one(self):
         class FirstEventStale(GestureControls):
