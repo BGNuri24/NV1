@@ -67,6 +67,8 @@ def _prompt(utterance: ReconstructionInput) -> str:
     lines = [f"Transcript: {utterance.original_transcript}"]
     if utterance.personal_vocabulary:
         lines.append("Words this person often uses: " + "; ".join(utterance.personal_vocabulary))
+    if utterance.local_style:
+        lines.append("Speaking style only. The current transcript determines meaning: " + " ".join(utterance.local_style))
     for pattern in utterance.confirmed_speech_patterns:
         lines.append(f"Earlier confirmed: {pattern.original_transcript!r} meant {pattern.confirmed_sentence!r}")
     return "\n".join(lines)
@@ -144,7 +146,20 @@ class LocalLlamaReconstructor:
             )
             reply = response["choices"][0]["message"]["content"] or ""
         except (KeyError, IndexError, TypeError):
-            return _ask_to_repeat(original)
+            reply = ""
         except Exception as exc:
             raise ReconstructionError("Local reconstruction failed.") from exc
-        return parse_reply(original, utterance.language or self.settings.language, reply)
+        language = utterance.language or self.settings.language
+        result = parse_reply(original, language, reply)
+        preferred = utterance.local_preferred_sentence
+        if preferred is None or not preserves_literal_details(original, preferred, language):
+            return result
+        alternatives = tuple(
+            item for item in result.suggestions if _normalized(item.proposed_sentence) != _normalized(preferred)
+        )
+        return ReconstructionResult(
+            original_transcript=original,
+            suggestions=(Suggestion(id=uuid4(), proposed_sentence=preferred), *alternatives[:MAX_SUGGESTIONS - 1]),
+            clarification_required=False,
+            clarification_question=None,
+        )

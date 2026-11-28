@@ -73,6 +73,8 @@ class ReconstructionInput(_ReconstructionModel):
     personal_vocabulary: tuple[ContextText, ...] = Field(default=(), max_length=24)
     confirmed_speech_patterns: tuple[ConfirmedSpeechPattern, ...] = Field(default=(), max_length=8)
     transcription_uncertainty: TranscriptionUncertainty | None = None
+    local_preferred_sentence: ContextText | None = Field(default=None, exclude=True)
+    local_style: tuple[ContextText, ...] = Field(default=(), max_length=3, exclude=True)
 
 
 class Suggestion(_ReconstructionModel):
