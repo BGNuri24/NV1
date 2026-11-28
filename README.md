@@ -266,6 +266,29 @@ Only relevant vocabulary and confirmed text pairs can be shared, subject to the 
 & $StagePython -m unittest tests.test_stage7_personalization.ProfileTests.test_retrieved_example_changes_mock_reconstruction_but_current_input_keeps_priority -v
 ```
 
+## Launch the desktop dashboard (Stage 8)
+
+Run these commands from the project root in PowerShell. Use Python with Tcl/Tk installed. Install the camera and Silero models using the Stage 5 and Stage 6 instructions if you want those options.
+
+```powershell
+$StagePython = '.\.venv311\Scripts\python.exe'
+& $StagePython -m pip install -r requirements-dashboard.txt -r requirements-vision.txt -r requirements-vad.txt
+& $StagePython main.py dashboard
+```
+
+To see the dashboard and try the confirmation controls without devices, API credentials, or profile writes, run the simulated preview.
+
+```powershell
+& $StagePython main.py dashboard --demo
+```
+
+1. Open **Devices**, refresh audio, and choose the exact WASAPI microphone, AirPods output and independent speaker output. The AirPods status shows endpoint availability from the last scan. Test the microphone level and both fixed tones before starting. Choose a webcam, then select **Calibrate** and hold your neutral position.
+2. Set the language, speaking voice, gesture sensitivity, microphone gain and end-of-speech pause in **Accessibility**. Select **Energy** if you are using the Stage 6 fallback. Set the confirmation window and choose either keyboard shortcut pair. Configure the local key in `.env` and opt in to the three processing permissions in **Devices**.
+3. In **Communication**, select **Start listening** once for hands-free turns or **Record once** for manual capture. The meter shows actual peak levels in dBFS. Processing time measures transcription, reconstruction and voice synthesis up to private playback. Confirm only after hearing the private preview. A nod or the confirm control approves that preview. A shake or the reject control advances to the next preview or asks for clarification. **Stop** or **Escape** cancels the turn and stops listening.
+4. In **Memory**, edit vocabulary and mappings, and save the permissions you want. You can also save the current accessibility and voice preferences with the profile. Use **Reload** to see mappings learned since you opened the editor. Disable the profile and save to stop using it. **Delete profile** removes it after confirmation.
+
+The microphone can pick up nearby speech while a session is active. The dashboard keeps audio, camera frames and transcript display data in memory. The live cloud operations follow the existing opt-in permissions. The standalone audio, camera and communication commands remain available.
+
 ## Bluetooth troubleshooting
 
 - **AirPods show up only as WDM-KS or are absent.** A hands-free driver entry can appear before Windows exposes an active WASAPI endpoint. Check that the AirPods are connected in Bluetooth settings and visible under both **Input** and **Output** in **Settings → System → Sound**. Run `list` again from a fresh process. If the audio endpoints still fail to appear, remove the AirPods in Bluetooth settings, pair again, and check for updated Bluetooth and audio drivers from the PC manufacturer. [Microsoft Bluetooth audio troubleshooting](https://support.microsoft.com/en-us/windows/hardware/audio/fix-sound-or-audio-problems-in-windows)

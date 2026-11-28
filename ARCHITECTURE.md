@@ -97,3 +97,7 @@ Capture closes before transcription. The microphone stays closed throughout reco
 Before reconstruction, local retrieval compares the current transcript with saved examples and vocabulary. It filters conflicting literal details, ranks matches, and applies a small UTF-8 byte budget. It attaches selected text to the existing reconstruction context fields. The transcript and current-language evidence keep priority. The cloud adapter still requires reconstruction consent.
 
 After a candidate passes the existing confirmation gate and public playback completes, learning can save the raw transcript text and the exact selected sentence. Rejection, expiry, cancellation and delivery failures leave learning untouched. The storage layer receives transcript and sentence strings. Audio and camera frames follow the existing ephemeral paths.
+
+## Stage 8 desktop dashboard
+
+CustomTkinter renders the dashboard in the UI process. A spawned audio process runs the existing workflow, providers, audio diagnostics and camera calibration on its main thread. It sends snapshots and in-memory peak levels through queues. A shared stop event cancels capture and blocks a pending decision even while the audio process is waiting for a service. Dashboard buttons send the same attempt and candidate token used by gesture confirmation. Simulated previews run inside the UI process and use no devices or providers.
