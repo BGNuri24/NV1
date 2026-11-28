@@ -112,6 +112,8 @@ def _capture_until(
     meter: Callable[[float], None] | None = None,
 ) -> int:
     """Capture into ``samples`` until ``stop`` is set or the buffer is full. Returns the frame count."""
+    if stop.is_set():
+        raise AudioStreamError("Recording stopped before any audio was captured. Record for longer.")
     finished = Event()
     position = 0
     status_error = ""
@@ -140,6 +142,8 @@ def _capture_until(
             finished_callback=finished.set,
         )
         with closing(stream):
+            if stop.is_set():
+                raise AudioStreamError("Recording stopped before any audio was captured. Record for longer.")
             stream.start()
             grace = max(3.0, 2 * stream.latency)
             deadline = monotonic() + len(samples) / stream_format.sample_rate + grace
@@ -162,6 +166,8 @@ def _capture_until(
             f"Recording incomplete on {device.label} ({status_error}). "
             "Check whether the device disconnected, reconnect it and rerun the list command."
         )
+    if position < len(samples) and not stop.is_set():
+        raise AudioStreamError(f"Recording on {device.label} ended before all frames arrived. Check the connection.")
     return position
 
 

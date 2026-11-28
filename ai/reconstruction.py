@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 import openai
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_validator
 
-from config import ReconstructionSettings
+from config import OPENAI_API_BASE_URL, ReconstructionSettings
 
 
 RECONSTRUCTION_INSTRUCTIONS = """\
@@ -132,9 +132,9 @@ def _ask_to_repeat(original: str) -> ReconstructionResult:
 
 
 def preserves_literal_details(original: str, candidate: str, language: str | None) -> bool:
-    if set(_NUMBER.findall(original)) != set(_NUMBER.findall(candidate)):
+    if _NUMBER.findall(original) != _NUMBER.findall(candidate):
         return False
-    return language != "en" or bool(_ENGLISH_NEGATION.search(original)) == bool(_ENGLISH_NEGATION.search(candidate))
+    return language != "en" or len(_ENGLISH_NEGATION.findall(original)) == len(_ENGLISH_NEGATION.findall(candidate))
 
 
 class OpenAIReconstructor:
@@ -150,7 +150,8 @@ class OpenAIReconstructor:
             )
         self.settings = settings
         self._client = client if client is not None else openai.OpenAI(
-            api_key=settings.api_key, timeout=settings.timeout_seconds, max_retries=0
+            api_key=settings.api_key, base_url=OPENAI_API_BASE_URL,
+            timeout=settings.timeout_seconds, max_retries=0,
         )
 
     def reconstruct(self, utterance: ReconstructionInput) -> ReconstructionResult:

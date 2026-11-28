@@ -40,7 +40,8 @@ class DashboardWorkflowTests(unittest.TestCase):
 
         self.synthesis.synthesize.side_effect = synthesize
         self.workflow = CommunicationWorkflow(
-            self.audio, self.asr, self.reconstruction, self.synthesis, clock=lambda: self.now, expose_details=True,
+            self.audio, self.asr, self.reconstruction, self.synthesis, clock=lambda: self.now,
+            expose_details=True, timing_clock=lambda: self.now,
         )
 
     def test_snapshot_shows_real_text_and_processing_time_but_no_token_during_private_audio(self):

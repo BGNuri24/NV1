@@ -2,11 +2,12 @@
 
 from collections import deque
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import StrEnum, auto
 from math import isfinite
 from threading import Event, Lock
-from time import monotonic
+from time import monotonic, perf_counter
 from typing import Protocol
 from uuid import UUID, uuid4
 from warnings import warn
@@ -62,6 +63,7 @@ class WorkflowView:
     alternatives: tuple[str, ...] = ()
     confirmation: Confirmation | None = None
     processing_seconds: float | None = None
+    stage_seconds: tuple[tuple[str, float], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +94,7 @@ class CommunicationWorkflow:
         self, audio: AudioSession, transcriber: Transcriber, reconstructor: Reconstructor, synthesizer: Synthesizer,
         *, confirmation_seconds: float = 30, clock: Callable[[], float] = monotonic,
         personalization: Personalization | None = None, expose_details: bool = False,
+        timing_clock: Callable[[], float] = perf_counter,
     ) -> None:
         if not isfinite(confirmation_seconds) or not 1 <= confirmation_seconds <= 300:
             raise ValueError("Confirmation time must be between 1 and 300 seconds.")
@@ -101,6 +104,7 @@ class CommunicationWorkflow:
         self._synthesizer = synthesizer
         self._confirmation_seconds = confirmation_seconds
         self._clock = clock
+        self._timing_clock = timing_clock
         self._personalization = personalization
         self._expose_details = expose_details
         self._transcript = ""
@@ -108,6 +112,7 @@ class CommunicationWorkflow:
         self._alternatives: tuple[str, ...] = ()
         self._processing_started: float | None = None
         self._processing_seconds: float | None = None
+        self._stage_seconds: dict[str, float] = {}
         self._lock = Lock()
         self._state = State.IDLE
         self._message = ""
@@ -136,6 +141,7 @@ class CommunicationWorkflow:
             return WorkflowView(
                 self._state, self._message, self._transcript, self._candidate, self._alternatives,
                 preview.confirmation if preview is not None else None, self._processing_seconds,
+                tuple(self._stage_seconds.items()),
             )
 
     def start(self, seconds: float, stop: Event | None = None) -> bool:
@@ -170,6 +176,7 @@ class CommunicationWorkflow:
             self._alternatives = ()
             self._processing_seconds = None
             self._processing_started = None
+            self._stage_seconds.clear()
         self._run(attempt, lambda: self._record_and_preview(attempt, initial, capture))
         return True
 
@@ -254,6 +261,19 @@ class CommunicationWorkflow:
                     else:
                         self._finish_locked(State.ERROR, self._error_message(exc))
 
+    @contextmanager
+    def _measure(self, stage: str):
+        if not self._expose_details:
+            yield
+            return
+        started = self._timing_clock()
+        try:
+            yield
+        finally:
+            elapsed = self._timing_clock() - started
+            with self._lock:
+                self._stage_seconds.setdefault(stage, elapsed)
+
     def _error_message(self, exc: Exception) -> str:
         if isinstance(exc, (AudioError, SynthesisError)):
             return str(exc)
@@ -271,12 +291,14 @@ class CommunicationWorkflow:
         routes = self._audio.output_routes()
         if attempt.stop.is_set():
             raise _AttemptCancelled
-        recording = capture(attempt)
+        with self._measure("capture"):
+            recording = capture(attempt)
         self._advance(attempt, State.RECORDING, State.TRANSCRIBING)
         if self._expose_details:
-            self._processing_started = self._clock()
+            self._processing_started = self._timing_clock()
         try:
-            transcript = self._transcriber.transcribe(recording)
+            with self._measure("transcription"):
+                transcript = self._transcriber.transcribe(recording)
         finally:
             del recording
 
@@ -291,13 +313,14 @@ class CommunicationWorkflow:
             return
 
         self._advance(attempt, State.TRANSCRIBING, State.RECONSTRUCTING)
-        utterance = ReconstructionInput(original_transcript=transcript.text, language=transcript.language)
-        if self._personalization is not None:
-            try:
-                utterance = self._personalization.enrich(utterance)
-            except ProfileError:
-                warn("The local profile could not be read. Reconstruction continued without it.", stacklevel=1)
-        result = self._reconstructor.reconstruct(utterance)
+        with self._measure("reconstruction"):
+            utterance = ReconstructionInput(original_transcript=transcript.text, language=transcript.language)
+            if self._personalization is not None:
+                try:
+                    utterance = self._personalization.enrich(utterance)
+                except ProfileError:
+                    warn("The local profile could not be read. Reconstruction continued without it.", stacklevel=1)
+            result = self._reconstructor.reconstruct(utterance)
         if result.original_transcript != transcript.text:
             raise ReconstructionError("The reconstruction did not match the current transcript.")
         with self._lock:
@@ -319,15 +342,17 @@ class CommunicationWorkflow:
             if self._expose_details:
                 self._candidate = suggestion.proposed_sentence
                 self._alternatives = tuple(item.proposed_sentence for item in attempt.remaining)
-        synthesized = self._synthesizer.synthesize(suggestion.proposed_sentence, attempt.stop)
-        clip = AudioClip(synthesized.samples.copy(), synthesized.sample_rate)
-        clip.samples.setflags(write=False)
+        with self._measure("synthesis"):
+            synthesized = self._synthesizer.synthesize(suggestion.proposed_sentence, attempt.stop)
+            clip = AudioClip(synthesized.samples.copy(), synthesized.sample_rate)
+            clip.samples.setflags(write=False)
         with self._lock:
             self._check_locked(attempt, State.GENERATING_AUDIO)
             if self._processing_started is not None and self._processing_seconds is None:
-                self._processing_seconds = self._clock() - self._processing_started
+                self._processing_seconds = self._timing_clock() - self._processing_started
         self._advance(attempt, State.GENERATING_AUDIO, State.PRIVATE_PLAYBACK)
-        self._audio.play_preview(routes, clip, attempt.stop)
+        with self._measure("private_playback"):
+            self._audio.play_preview(routes, clip, attempt.stop)
         with self._lock:
             self._check_locked(attempt, State.PRIVATE_PLAYBACK)
             confirmation = Confirmation(attempt.id, suggestion.id, self._clock() + self._confirmation_seconds)
@@ -337,7 +362,8 @@ class CommunicationWorkflow:
     def _deliver(self, attempt: _Attempt, preview: _Preview) -> None:
         with self._lock:
             self._check_locked(attempt, State.PUBLIC_PLAYBACK)
-        self._audio._play_confirmed(preview.routes, preview.clip, attempt.stop)
+        with self._measure("public_playback"):
+            self._audio._play_confirmed(preview.routes, preview.clip, attempt.stop)
         with self._lock:
             self._check_locked(attempt, State.PUBLIC_PLAYBACK)
             message = "Delivered."
