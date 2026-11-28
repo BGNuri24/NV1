@@ -129,6 +129,13 @@ class ProfileStore:
                 raise ProfileError("A local profile already exists.")
             self._write(Profile())
 
+    def save(self, profile: Profile, *, expected: Profile | None) -> None:
+        """Apply a user edit only if the profile still matches the editor's loaded copy."""
+        with self._locked():
+            if self.read() != expected:
+                raise ProfileError("The profile changed while editing. Reload it before saving.")
+            self._write(profile)
+
     def authorize(self, enabled: bool, *, learn: bool = False, share: bool = False) -> None:
         with self._locked():
             profile = self.read()

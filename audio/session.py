@@ -108,7 +108,8 @@ def _wait_for_completion(stream, finished: Event, timeout: float, stop: Event | 
 
 
 def _capture_until(
-    device: Device, stream_format: StreamFormat, samples: NDArray[np.float32], stop: Event
+    device: Device, stream_format: StreamFormat, samples: NDArray[np.float32], stop: Event,
+    meter: Callable[[float], None] | None = None,
 ) -> int:
     """Capture into ``samples`` until ``stop`` is set or the buffer is full. Returns the frame count."""
     finished = Event()
@@ -122,6 +123,8 @@ def _capture_until(
             raise sd.CallbackAbort
         count = min(frames, len(samples) - position)
         samples[position : position + count] = data[:count]
+        if meter is not None and count:
+            meter(float(np.max(np.abs(data[:count]))))
         position += count
         if position == len(samples) or stop.is_set():
             raise sd.CallbackStop
@@ -173,7 +176,7 @@ def _tone(frequency: int) -> AudioClip:
 
 def _capture_speech(
     device: Device, stream_format: StreamFormat, detector: VoiceDetector, settings: ListeningSettings,
-    stop: Event, on_speech: Callable[[], None],
+    stop: Event, on_speech: Callable[[], None], meter: Callable[[float], None] | None = None,
 ) -> AudioClip:
     rate = stream_format.sample_rate
     block_size = round(rate * FRAME_SECONDS)
@@ -223,6 +226,8 @@ def _capture_speech(
                     failure = "invalid microphone samples"
                     break
                 np.clip(mono, -1, 1, out=mono)
+                if meter is not None:
+                    meter(float(np.max(np.abs(mono))))
                 was_recording = utterance.recording
                 speech = detector.is_speech(mono, rate, recording=was_recording)
                 if stop.is_set():
@@ -252,8 +257,9 @@ class PlaybackRoutes:
 
 
 class AudioSession:
-    def __init__(self, settings: AudioSettings) -> None:
+    def __init__(self, settings: AudioSettings, *, meter: Callable[[float], None] | None = None) -> None:
         self.settings = settings
+        self._meter = meter
 
     def microphone(self) -> Device:
         return resolve_device(self.settings.microphone, "input", "microphone")
@@ -286,7 +292,7 @@ class AudioSession:
             samples = np.empty(
                 (round(max_seconds * stream_format.sample_rate), stream_format.channels), dtype=np.float32
             )
-            frames = _capture_until(device, stream_format, samples, stop)
+            frames = _capture_until(device, stream_format, samples, stop, self._meter)
             # Hold the lock during the profile transition, after the stream has closed.
             sleep(self.settings.settle_seconds)
         if not frames:
@@ -303,7 +309,7 @@ class AudioSession:
             device = self.microphone()
             stream_format = negotiate_format(device, "input", self.settings.sample_rate)
             try:
-                clip = _capture_speech(device, stream_format, detector, settings, stop, on_speech)
+                clip = _capture_speech(device, stream_format, detector, settings, stop, on_speech, self._meter)
             finally:
                 # Allow the Bluetooth profile change after the input has closed.
                 stop.wait(self.settings.settle_seconds)
