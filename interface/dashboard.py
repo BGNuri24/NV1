@@ -5,7 +5,7 @@ import json
 import multiprocessing as mp
 import re
 from dataclasses import replace
-from math import log10, sin
+from math import log10
 from queue import Empty
 from time import monotonic
 from tkinter import BooleanVar, Canvas, StringVar, TclError, messagebox
@@ -15,24 +15,31 @@ import customtkinter as ctk
 from pydantic import ValidationError
 
 from config import SYNTHESIS_VOICES, AudioSettings, GestureSettings, ListeningSettings, MotionSettings
-from core.workflow import Confirmation, Decision, State, WorkflowView
+from core.workflow import Confirmation, Decision, State, StemMode, WorkflowView
 from interface.dashboard_runtime import BUTTONS_LABEL, SessionOptions, airpods_status, worker
+from interface.stem_controls import StemControlsError, StemPress, StemPressCounter, WindowsStemControls
 from personalization.profile import Profile
 
 
-BG = "#0B111C"
-NAV = "#101826"
-CARD = "#151F2F"
-FIELD = "#101927"
-EDGE = "#293B53"
-TEXT = "#F1F6FF"
-MUTED = "#ADBED3"
-CYAN = "#76E0F0"
-BLUE = "#244777"
-ORANGE = "#FFD088"
+BG = "#14171A"
+NAV = "#191D21"
+CARD = "#20252A"
+FIELD = "#171C20"
+EDGE = "#384047"
+TEXT = "#F1F4F5"
+MUTED = "#AFBBC4"
+ACCENT = "#86E5C5"
+ACCENT_HOVER = "#ADF1DA"
+ACTIVE_FIELD = "#19362F"
+CONTROL = "#30383F"
+CONTROL_HOVER = "#424D55"
+DISABLED = "#292F34"
+ORANGE = "#FFCF83"
+RED = "#FF9D92"
 DEMO_TRANSCRIPT = "cof… mi, please"
 DEMO_MILK = "Could I have some milk, please?"
 DEMO_COFFEE = "Could I have coffee with milk, please?"
+DEMO_ALTERNATE = "I'd like a coffee and some milk, please."
 
 STATE_LABEL = {
     State.IDLE: "Microphone off",
@@ -47,9 +54,24 @@ STATE_LABEL = {
     State.CLARIFICATION_REQUIRED: "Clarification needed",
     State.ERROR: "Session paused",
 }
+STATE_ACCENT = {
+    State.LISTENING: ACCENT,
+    State.RECORDING: RED,
+    State.PRIVATE_PLAYBACK: ACCENT,
+    State.AWAITING_CONFIRMATION: ORANGE,
+    State.PUBLIC_PLAYBACK: ACCENT,
+    State.CLARIFICATION_REQUIRED: ORANGE,
+    State.ERROR: RED,
+}
 PLACEHOLDER = "Choose a device"
 AIRPODS_MOTION = "AirPods nod / shake"
+AIRPODS_STEM = "AirPods stem presses"
+AIRPODS_STEM_SCAN = "AirPods single-press scan"
+AIRPODS_STEM_REVIEW = "AirPods sequential review"
+STEM_MODES = {AIRPODS_STEM_REVIEW: StemMode.REVIEW, AIRPODS_STEM_SCAN: StemMode.SCAN,
+              AIRPODS_STEM: StemMode.PATTERNS}
 BUTTONS_ONLY = "Buttons only"
+DEFAULT_OFFLINE_VOICE_LABEL = "Default offline voice"
 _ESCAPES = {"\\": "\\", "r": "\r", "n": "\n", "u2192": "→", "u007c": "|"}
 
 
@@ -81,6 +103,7 @@ def parse_mappings(text):
         mappings.append({
             "transcript": _decode_mapping(transcript), "sentence": _decode_mapping(sentence),
             "language": language.strip() or None if divider else None,
+            "confirmations": 1,
         })
     return mappings
 
@@ -91,26 +114,26 @@ def label(parent, text="", *, size=14, bold=False, color=TEXT, **kwargs):
 
 
 def card(parent):
-    return ctk.CTkFrame(parent, fg_color=CARD, corner_radius=18, border_width=1, border_color=EDGE)
+    return ctk.CTkFrame(parent, fg_color=CARD, corner_radius=12, border_width=1, border_color=EDGE)
 
 
 def button(parent, text, command, *, primary=False, width=132):
     return ctk.CTkButton(
-        parent, text=text, command=command, width=width, height=42, corner_radius=10,
-        fg_color=CYAN if primary else BLUE, hover_color="#AEEEF5" if primary else "#355B8E",
-        text_color=BG if primary else TEXT, text_color_disabled="#AAB9CA",
+        parent, text=text, command=command, width=width, height=42, corner_radius=8,
+        fg_color=ACCENT if primary else CONTROL, hover_color=ACCENT_HOVER if primary else CONTROL_HOVER,
+        text_color=BG if primary else TEXT, text_color_disabled=MUTED,
         font=("Segoe UI", 14, "bold"),
     )
 
 
 def set_enabled(control, enabled, *, primary=False):
     control.configure(state="normal" if enabled else "disabled",
-                      fg_color=(CYAN if primary else BLUE) if enabled else EDGE)
+                      fg_color=(ACCENT if primary else CONTROL) if enabled else DISABLED)
 
 
 def text_box(parent, height, *, size=15):
     return ctk.CTkTextbox(parent, height=height, fg_color=FIELD, text_color=TEXT,
-                          border_width=1, border_color=EDGE, corner_radius=10,
+                          border_width=1, border_color=EDGE, corner_radius=8,
                           font=("Segoe UI", size), wrap="word", padx=12, pady=8)
 
 
@@ -123,46 +146,54 @@ def render_text(widget, value):
 
 class AudioMeter(Canvas):
     def __init__(self, parent):
-        super().__init__(parent, height=72, highlightthickness=0, bg=CARD)
-        self.history = [0.0] * 64
+        super().__init__(parent, height=43, width=1, highlightthickness=0, bg=CARD)
         self.level = 0.0
         self.bind("<Configure>", lambda _: self.draw())
 
     def sample(self, peak):
         self.level = max(0.0, min(1.0, peak))
-        self.history = self.history[1:] + [self.level]
         self.draw()
 
     def draw(self):
         self.delete("all")
-        width, height = self.winfo_width(), self.winfo_height()
-        spacing = width / len(self.history)
-        for index, sample in enumerate(self.history):
-            visible = max(0.0, (20 * log10(max(sample, 1e-4)) + 65) / 65)
-            half = 2 + visible * (height / 2 - 5)
-            x = (index + 0.5) * spacing
-            shade = CYAN if visible > 0.28 else EDGE
-            self.create_line(x, height / 2 - half, x, height / 2 + half, fill=shade,
-                             width=max(2, spacing * 0.47), capstyle="round")
+        width = self.winfo_width()
+        if width < 42:
+            return
+        left, right = 4, width - 4
+        step = (right - left) / 20
+        level = 20 * log10(max(self.level, 1e-4))
+        for index in range(20):
+            threshold = -60 + 3 * index
+            shade = RED if threshold >= -3 else ORANGE if threshold >= -12 else ACCENT
+            start = left + index * step
+            self.create_rectangle(start, 5, start + step - 2, 19,
+                                  fill=shade if level >= threshold else EDGE, outline="")
+        for mark in (-60, -45, -30, -15, 0):
+            x = left + (right - left) * (mark + 60) / 60
+            anchor = "w" if mark == -60 else "e" if mark == 0 else "center"
+            self.create_text(x, 32, text=str(mark), anchor=anchor, fill=MUTED, font=("Segoe UI", 8))
 
 
 class Dashboard(ctk.CTk):
-    def __init__(self, *, demo=False, offline=False):
+    def __init__(self, *, demo=False, offline=False, airpods_stem=False):
         super().__init__(fg_color=BG)
-        self.title("NV1 · offline test" if offline else "NV1")
         self.geometry("1150x820")
         self.minsize(970, 670)
         self.demo = demo
         self.offline = offline and not demo
-        # Offline mode starts listening by itself once all three audio routes are selected.
-        self.auto_listen = self.offline
+        self.airpods_stem = self.offline and airpods_stem
+        self.title("NV1 · AirPods stem test" if self.airpods_stem else "NV1 · offline test" if self.offline else "NV1")
+        self.auto_listen = self.offline and not self.airpods_stem
         self.mode = StringVar(value=BUTTONS_LABEL if self.offline else "")
+        self.decide_with = StringVar(value=AIRPODS_STEM_REVIEW if self.airpods_stem else AIRPODS_MOTION)
         self.busy = ""
         self.view = WorkflowView()
         self.sent = None
         self.closing = False
         self.devices = []
         self.audio_defaults = AudioSettings()
+        self.offline_voice_ids: dict[str, str | None] = {DEFAULT_OFFLINE_VOICE_LABEL: None}
+        self.offline_voices_loaded = False
         self.profile = None
         self.profile_loaded = False
         self.held_keys = set()
@@ -174,6 +205,12 @@ class Dashboard(ctk.CTk):
         self.demo_callbacks = []
         self.demo_memory = ""
         self.poll_handle = None
+        self.stem_controls: WindowsStemControls | None = None
+        self.stem_token: Confirmation | None = None
+        self.stem_counter = StemPressCounter()
+        self.stem_test_counted = False
+        self.stem_test_missing: set[int] = set()
+        self.stem_test_deadline = 0.0
         self.public_value = "Locked"
         self.notice = StringVar(value="")
         self.airpods = StringVar(value="Simulated AirPods" if demo else "Checking audio endpoints…")
@@ -189,7 +226,7 @@ class Dashboard(ctk.CTk):
             self.process = context.Process(target=worker, args=(self.requests, self.decisions, self.events, self.stop_event),
                                            name="nv1-audio", daemon=True)
             self.process.start()
-            self._request("devices")
+            self._request("devices", self.offline)
             self.poll_handle = self.after(35, self._poll)
         else:
             self.notice.set("Choose Start listening to begin. This demo uses simulated data, with no live devices or cloud services.")
@@ -199,16 +236,16 @@ class Dashboard(ctk.CTk):
     def _build(self):
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(0, weight=1)
-        sidebar = ctk.CTkFrame(self, fg_color=NAV, corner_radius=0, width=214)
+        sidebar = ctk.CTkFrame(self, fg_color=NAV, corner_radius=0, width=190)
         sidebar.grid(row=0, column=0, sticky="ns")
         sidebar.pack_propagate(False)
         brand = ctk.CTkFrame(sidebar, fg_color="transparent")
-        brand.pack(fill="x", padx=21, pady=(28, 28))
+        brand.pack(fill="x", padx=18, pady=(25, 28))
         logo = Canvas(brand, width=37, height=37, bg=NAV, highlightthickness=0)
         logo.pack(side="left", padx=(0, 9))
-        logo.create_oval(2, 2, 35, 35, fill=BLUE, outline="")
+        logo.create_oval(2, 2, 35, 35, fill=ACTIVE_FIELD, outline="")
         for x, height in [(11, 8), (16, 15), (21, 19), (26, 10)]:
-            logo.create_line(x, 18 - height / 2, x, 18 + height / 2, fill=CYAN, width=2.4, capstyle="round")
+            logo.create_line(x, 18 - height / 2, x, 18 + height / 2, fill=ACCENT, width=2.4, capstyle="round")
         label(brand, "NV1", size=18, bold=True).pack(side="left")
         self.main = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
         self.main.grid(row=0, column=1, sticky="nsew")
@@ -220,25 +257,26 @@ class Dashboard(ctk.CTk):
             ("Accessibility", self._build_access),
             ("Memory", self._build_memory),
         ):
-            nav = button(sidebar, name, lambda page=name: self._show(page), width=167)
-            nav.configure(anchor="w")
-            nav.pack(padx=20, pady=(0, 8))
+            nav = button(sidebar, name, lambda page=name: self._show(page), width=158)
+            nav.configure(anchor="w", height=40)
+            nav.pack(padx=16, pady=(0, 5))
             self.tabs[name] = nav
             page = ctk.CTkScrollableFrame(self.main, fg_color=BG, corner_radius=0,
-                                          scrollbar_button_color=EDGE, scrollbar_button_hover_color=BLUE)
+                                          scrollbar_button_color=EDGE, scrollbar_button_hover_color=CONTROL_HOVER)
             self.pages[name] = page
             build(page)
         if self.demo or self.offline:
             label(sidebar, "SIMULATED DEMO" if self.demo else "OFFLINE TEST", size=12, bold=True, color=ORANGE).pack(
                 side="bottom", anchor="w", padx=25, pady=(0, 23),
             )
-        self._show("Communication")
+        self._show("Devices" if self.airpods_stem else "Communication")
 
     def _show(self, name):
         self.visible_page = name
         for key, page in self.pages.items():
             page.pack_forget()
-            self.tabs[key].configure(fg_color=BLUE if name == key else NAV)
+            self.tabs[key].configure(fg_color=ACTIVE_FIELD if name == key else NAV,
+                                     text_color=ACCENT if name == key else MUTED)
         self.pages[name].pack(fill="both", expand=True, padx=(18, 14), pady=(8, 9))
         if name == "Memory" and not self.profile_loaded and not self.demo and not self.busy:
             self._request("profile_load")
@@ -251,63 +289,92 @@ class Dashboard(ctk.CTk):
     def _build_session(self, page):
         self._heading(page, "Communication")
         hero = card(page)
-        hero.pack(fill="x", padx=12, pady=(5, 15))
-        header = ctk.CTkFrame(hero, fg_color="transparent")
-        header.pack(fill="x", padx=20, pady=(14, 1))
-        label(header, size=13, color=CYAN, textvariable=self.airpods).pack(side="left")
-        if self.offline:
-            label(hero, size=13, bold=True, color=ORANGE, textvariable=self.mode).pack(anchor="w", padx=20)
-        self.state_label = label(hero, "Microphone off", size=28, bold=True)
-        self.state_label.pack(anchor="w", padx=20, pady=(2, 0))
-        self.meter = AudioMeter(hero)
-        self.meter.pack(fill="x", padx=20, pady=(3, 1))
-        meter_row = ctk.CTkFrame(hero, fg_color="transparent")
-        meter_row.pack(fill="x", padx=20)
-        label(meter_row, "Microphone level", size=12, color=MUTED).pack(side="left")
+        hero.pack(fill="x", padx=12, pady=(9, 16))
+        hero.grid_columnconfigure(0, weight=3)
+        hero.grid_columnconfigure(1, weight=2, minsize=206)
+        session = ctk.CTkFrame(hero, fg_color="transparent")
+        session.grid(row=0, column=0, sticky="nsew", padx=(16, 8), pady=13)
+        status = ctk.CTkFrame(session, fg_color="transparent")
+        status.pack(fill="x")
+        self.state_indicator = ctk.CTkFrame(status, width=9, height=9, corner_radius=4, fg_color=MUTED)
+        self.state_indicator.pack(side="left", padx=(0, 8))
+        self.state_label = label(status, "Microphone off", size=22, bold=True)
+        self.state_label.pack(side="left")
+        label(session, size=12, color=MUTED, textvariable=self.airpods).pack(anchor="w", pady=(0, 7))
+        actions = ctk.CTkFrame(session, fg_color="transparent")
+        actions.pack(fill="x")
+        self.start_button = button(actions, "Start listening", lambda: self._start(False), primary=True, width=125)
+        self.start_button.pack(side="left", padx=(0, 8))
+        self.manual_button = button(actions, "Record once", lambda: self._start(True), width=113)
+        self.manual_button.pack(side="left", padx=(0, 8))
+        self.stop_button = button(actions, "Stop · Esc", self.stop_session, width=88)
+        self.stop_button.pack(side="left")
+
+        monitor = ctk.CTkFrame(hero, fg_color="transparent")
+        monitor.grid(row=0, column=1, sticky="ew", padx=(12, 16), pady=13)
+        meter_row = ctk.CTkFrame(monitor, fg_color="transparent")
+        meter_row.pack(fill="x")
+        label(meter_row, "Microphone level", size=13, bold=True).pack(side="left")
         self.peak_label = label(meter_row, "— dBFS", size=12, color=MUTED)
         self.peak_label.pack(side="right")
-        actions = ctk.CTkFrame(hero, fg_color="transparent")
-        actions.pack(fill="x", padx=20, pady=(10, 15))
-        self.start_button = button(actions, "Start listening", lambda: self._start(False), primary=True)
-        self.start_button.pack(side="left", padx=(0, 8))
-        self.manual_button = button(actions, "Record once", lambda: self._start(True))
-        self.manual_button.pack(side="left", padx=(0, 8))
-        self.stop_button = button(actions, "Stop · Esc", self.stop_session)
-        self.stop_button.pack(side="left")
+        self.meter = AudioMeter(monitor)
+        self.meter.pack(fill="x", pady=(5, 0))
+
         row = ctk.CTkFrame(page, fg_color="transparent")
         row.pack(fill="x", padx=12, pady=(0, 8))
-        row.grid_columnconfigure(0, weight=3)
-        row.grid_columnconfigure(1, weight=2)
+        row.grid_columnconfigure(0, weight=1)
+        row.grid_columnconfigure(1, minsize=278)
+
         speech = card(row)
-        speech.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
-        gate = card(row)
-        gate.grid(row=0, column=1, sticky="nsew")
-        label(speech, "Raw speech-to-text", size=17, bold=True).pack(fill="x", padx=16, pady=(11, 1))
-        self.transcript = text_box(speech, 45)
-        self.transcript.pack(fill="x", padx=16, pady=(0, 5))
+        speech.grid(row=0, column=0, sticky="new", padx=(0, 14))
+        label(speech, "Raw speech-to-text", size=17, bold=True).pack(fill="x", padx=16, pady=(12, 3))
+        self.transcript = text_box(speech, 64, size=17)
+        self.transcript.pack(fill="x", padx=16, pady=(0, 12))
+        ctk.CTkFrame(speech, height=1, fg_color=EDGE).pack(fill="x", padx=16, pady=(0, 7))
         self.option_rows = []
-        for title in ("Best option", "Second best", "Third best"):
-            heading = label(speech, title, color=MUTED, size=13, bold=True)
-            heading.pack(fill="x", padx=16, pady=(2, 1))
-            option = text_box(speech, 52)
-            option.pack(fill="x", padx=16, pady=(0, 6))
+        self.option_buttons = []
+        for index, title in enumerate(("Best option", "Second best", "Third best")):
+            option_header = ctk.CTkFrame(speech, fg_color="transparent")
+            option_header.pack(fill="x", padx=16, pady=(1, 3))
+            heading = label(option_header, title, color=MUTED, size=13, bold=True)
+            heading.pack(side="left")
+            select = button(option_header, f"Preview · {index + 1}", lambda: None, width=112)
+            select.configure(height=32)
+            select.pack(side="right")
+            self.option_buttons.append(select)
+            option = text_box(speech, 58, size=17)
+            option.pack(fill="x", padx=16, pady=(0, 6 if title != "Third best" else 12))
             self.option_rows.append((title, heading, option))
-        label(gate, "Confirmation", size=17, bold=True).pack(fill="x", padx=16, pady=(11, 1))
-        self.gate_label = label(gate, "Waiting for a private preview", size=13, color=MUTED, wraplength=240)
-        self.gate_label.pack(fill="x", padx=16)
+
+        side = ctk.CTkFrame(row, fg_color="transparent")
+        side.grid(row=0, column=1, sticky="new")
+        gate = card(side)
+        gate.pack(fill="x")
+        label(gate, "Confirmation", size=17, bold=True).pack(fill="x", padx=16, pady=(12, 2))
+        output = ctk.CTkFrame(gate, fg_color=FIELD, corner_radius=8)
+        output.pack(fill="x", padx=16, pady=(3, 9))
+        self.public_label = label(output, "Speakers · Locked", size=14, bold=True)
+        self.public_label.pack(fill="x", padx=11, pady=4)
+        self.gate_label = label(gate, "Waiting for a private preview", size=13, color=MUTED, wraplength=230)
+        self.gate_label.pack(fill="x", padx=16, pady=(0, 4))
         self.confirm = button(gate, "Confirm and speak", lambda: None, primary=True)
-        self.confirm.pack(fill="x", padx=16, pady=(7, 5))
+        self.confirm.pack(fill="x", padx=16, pady=(0, 6))
         self.reject = button(gate, "Reject preview", lambda: None)
         self.reject.pack(fill="x", padx=16)
-        self.key_label = label(gate, "Ctrl+Enter confirms · Ctrl+R rejects", size=11, color=MUTED)
-        self.key_label.pack(fill="x", padx=16, pady=(1, 3))
-        self.public_label = label(gate, "Speakers · Locked", size=14, bold=True)
-        self.public_label.pack(fill="x", padx=16)
-        self.latency_label = label(gate, "Processing · —", size=13, color=MUTED)
-        self.latency_label.pack(fill="x", padx=16, pady=(0, 9))
-        self.stage_latency = label(gate, size=12, color=MUTED, wraplength=270)
+        self.key_label = label(gate, "Ctrl+Enter confirms · Ctrl+R rejects", size=12, color=MUTED)
+        self.key_label.pack(fill="x", padx=16, pady=(6, 10))
+        if self.offline:
+            label(gate, size=12, color=MUTED, wraplength=230, textvariable=self.mode).pack(
+                fill="x", padx=16, pady=(0, 12),
+            )
+
+        timing = card(side)
+        timing.pack(fill="x", pady=(12, 0))
+        self.latency_label = label(timing, "Processing · —", size=14, bold=True)
+        self.latency_label.pack(fill="x", padx=16, pady=(8, 8))
+        self.stage_latency = label(timing, size=12, color=MUTED, wraplength=230)
         label(page, textvariable=self.notice, size=13, color=MUTED, wraplength=710).pack(
-            fill="x", padx=15, pady=(0, 7),
+            fill="x", padx=13, pady=(0, 8),
         )
         self._apply_view(self.view)
 
@@ -318,11 +385,11 @@ class Dashboard(ctk.CTk):
                                   text_color=TEXT, font=("Segoe UI", 14))
         elif editable:
             widget = ctk.CTkComboBox(parent, variable=variable, values=values, height=38,
-                                    fg_color=FIELD, button_color=BLUE, dropdown_fg_color=NAV,
-                                    border_color=EDGE, font=("Segoe UI", 14))
+                                    fg_color=FIELD, button_color=CONTROL, button_hover_color=CONTROL_HOVER,
+                                    dropdown_fg_color=NAV, border_color=EDGE, font=("Segoe UI", 14))
         else:
             widget = ctk.CTkOptionMenu(parent, variable=variable, values=values, height=38,
-                                       fg_color=FIELD, button_color=BLUE, button_hover_color="#355B8E",
+                                       fg_color=FIELD, button_color=CONTROL, button_hover_color=CONTROL_HOVER,
                                        dropdown_fg_color=NAV, font=("Segoe UI", 14))
         widget.pack(fill="x", padx=16, pady=(0, 2))
         return widget
@@ -330,7 +397,7 @@ class Dashboard(ctk.CTk):
     def _switch(self, parent, text, variable, command=None):
         switch = ctk.CTkCheckBox(parent, text=text, variable=variable, command=command,
                                  text_color=TEXT, font=("Segoe UI", 14), border_color=MUTED,
-                                 fg_color=CYAN, hover_color="#AEEEF5", checkmark_color=BG)
+                                 fg_color=ACCENT, hover_color=ACCENT_HOVER, checkmark_color=BG)
         switch.pack(fill="x", padx=16, pady=7)
         return switch
 
@@ -338,6 +405,7 @@ class Dashboard(ctk.CTk):
         self._heading(page, "Devices", "Choose the microphone and the two playback routes for NV1.")
         routes = card(page)
         routes.pack(fill="x", padx=12, pady=8)
+        label(routes, "Audio routing", size=17, bold=True).pack(fill="x", padx=16, pady=(12, 0))
         self.mic, self.private, self.public = (StringVar(value=PLACEHOLDER) for _ in range(3))
         self.mic_menu = self._field(routes, "Microphone · WASAPI", self.mic, [PLACEHOLDER])
         self.private_menu = self._field(routes, "Private output · AirPods", self.private, [PLACEHOLDER])
@@ -345,21 +413,20 @@ class Dashboard(ctk.CTk):
         self.camera = StringVar(value="Off")
         self.camera_menu = self._field(routes, "Camera", self.camera, ["Off", *(f"Camera {index}" for index in range(5))])
         self.session_settings.extend((self.mic_menu, self.private_menu, self.public_menu, self.camera_menu))
-        self.decide_with = StringVar(value=AIRPODS_MOTION)
+        self.stem_test_status = StringVar(value="Test AirPods buttons checks the selected press mode.")
         if self.offline:
             self.camera_menu.configure(state="disabled")
             self.session_settings.append(self._field(
-                routes, "Decide with · offline test", self.decide_with, [AIRPODS_MOTION, BUTTONS_ONLY],
+                routes, "Decide with · offline test", self.decide_with, [*STEM_MODES, AIRPODS_MOTION, BUTTONS_ONLY],
             ))
-            label(routes, "AirPods gestures need a head-motion bridge that sends OpenTrack UDP to 127.0.0.1:4242. "
-                  "Without it, the Confirm and Reject buttons decide, and the Communication page says so.",
-                  size=12, color=MUTED, wraplength=600).pack(fill="x", padx=16, pady=(2, 0))
+            label(routes, textvariable=self.stem_test_status, size=13, color=MUTED,
+                  wraplength=600).pack(fill="x", padx=16, pady=(2, 0))
         for variable in (self.mic, self.private, self.public):
             variable.trace_add("write", lambda *_: self.after_idle(self._maybe_auto_start))
         actions = ctk.CTkFrame(routes, fg_color="transparent")
         actions.pack(fill="x", padx=16, pady=12)
         for title, action in (
-            ("Refresh audio", lambda: self._request("devices")),
+            ("Refresh audio", lambda: self._request("devices", self.offline)),
             ("Scan cameras", lambda: self._request("cameras")),
             ("Calibrate", self._calibrate),
         ):
@@ -375,6 +442,10 @@ class Dashboard(ctk.CTk):
         mic_test = button(tones, "Test mic level", self._test_mic)
         mic_test.pack(side="left", padx=(0, 7))
         self.audio_controls.append(mic_test)
+        if self.offline:
+            stem_test = button(tones, "Test AirPods buttons", self._test_stems, width=168)
+            stem_test.pack(side="left", padx=(0, 7))
+            self.audio_controls.append(stem_test)
         self.cancel_device = button(routes, "Cancel test · Esc", self.stop_session, width=158)
         self.cancel_device.pack(anchor="w", padx=16, pady=(0, 12))
         consent = card(page)
@@ -396,10 +467,12 @@ class Dashboard(ctk.CTk):
         self._heading(page, "Accessibility", "Adjust speech capture, gesture thresholds, and manual controls.")
         settings = card(page)
         settings.pack(fill="x", padx=12, pady=8)
+        label(settings, "Speech and confirmation", size=17, bold=True).pack(fill="x", padx=16, pady=(12, 0))
         self.access = {}
         for key, title, value, choices in (
             ("language", "Speech language · two-letter code", "auto", ["auto", "en", "bg", "es", "fr", "de", "it"]),
-            ("voice", "Synthetic voice", "marin", list(SYNTHESIS_VOICES)),
+            ("voice", "Speech voice", DEFAULT_OFFLINE_VOICE_LABEL if self.offline else "marin",
+             list(self.offline_voice_ids) if self.offline else list(SYNTHESIS_VOICES)),
             ("speed", "Voice speed · 0.25–1.5", "1.0", None),
             ("sensitivity", "Gesture sensitivity · 0.65–1.5", "1.0", None),
             ("silence", "Speech-ending silence · seconds", "2.5", None),
@@ -413,19 +486,31 @@ class Dashboard(ctk.CTk):
             control = self._field(settings, title, variable, choices, editable=key == "language")
             if key != "shortcut":
                 self.session_settings.append(control)
+            if key == "voice" and self.offline:
+                self.offline_voice_menu = control
+                preview = button(settings, "Preview voice in AirPods", self._preview_voice, width=205)
+                preview.pack(anchor="w", padx=16, pady=(4, 0))
+                self.audio_controls.append(preview)
+                self.voice_status = StringVar(value="Stop listening to change or preview a voice.")
+                label(settings, textvariable=self.voice_status, size=12, color=MUTED,
+                      wraplength=570).pack(fill="x", padx=16, pady=(3, 8))
         self.access["shortcut"].trace_add("write", self._shortcut_changed)
         label(settings, "Set the camera to Off in Devices to use manual confirmation exclusively.",
               size=13, color=MUTED, wraplength=590).pack(fill="x", padx=16, pady=12)
         label(page, textvariable=self.notice, size=13, color=MUTED, wraplength=680).pack(fill="x", padx=16, pady=8)
 
     def _build_memory(self, page):
-        self._heading(page, "Memory", "Manage the local profile and permissions for saved speech.")
+        self._heading(page, "Memory", "Stop listening to review or edit how NV1 learns from your speech.")
         permissions = card(page)
         permissions.pack(fill="x", padx=12, pady=(5, 10))
+        label(permissions, "Profile permissions", size=17, bold=True).pack(fill="x", padx=16, pady=(12, 0))
         self.profile_switches = tuple(BooleanVar(value=False) for _ in range(3))
-        for title, variable in zip(("Enable profile for dashboard sessions", "Learn from confirmed and delivered speech",
-                                    "Share relevant examples during cloud reconstruction"), self.profile_switches):
+        permissions_text = ("Use my profile", "Learn from confirmed speech after speaker playback",
+                            "Share relevant examples during cloud reconstruction")
+        for title, variable in zip(permissions_text[:2] if self.offline else permissions_text, self.profile_switches):
             self._switch(permissions, title, variable)
+        self.memory_summary = label(permissions, "No saved speech patterns", size=13, color=MUTED)
+        self.memory_summary.pack(fill="x", padx=16, pady=(0, 10))
         data = card(page)
         data.pack(fill="x", padx=12, pady=(0, 9))
         self.hints = {}
@@ -463,7 +548,7 @@ class Dashboard(ctk.CTk):
         set_enabled(self.start_button, idle, primary=True)
         set_enabled(self.manual_button, idle)
         set_enabled(self.stop_button, active)
-        cancellable = self.busy in ("calibrate", "cameras", "mic_test")
+        cancellable = self.busy in ("calibrate", "cameras", "mic_test", "stem_test", "voice_preview")
         set_enabled(self.cancel_device, cancellable)
         for control in self.session_settings:
             control.configure(state="disabled" if active else "normal")
@@ -507,7 +592,7 @@ class Dashboard(ctk.CTk):
                 offline=self.offline, motion=motion,
                 confirmation_seconds=float(self.access["deadline"].get()), manual_seconds=5,
                 detector=self.access["detector"].get(), language=self.access["language"].get().strip() or None,
-                voice=self.access["voice"].get(), voice_speed=float(self.access["speed"].get()),
+                voice=self._selected_voice(), voice_speed=float(self.access["speed"].get()),
                 consent=tuple(variable.get() for variable in self.consent),
                 personalize=bool(self.profile and self.profile.enabled),
             )
@@ -519,7 +604,44 @@ class Dashboard(ctk.CTk):
         if self.offline:
             self.mode.set(BUTTONS_LABEL)
             self.notice.set("Preparing the local audio session…")
+            stem_mode = STEM_MODES.get(self.decide_with.get())
+            if stem_mode is not None:
+                try:
+                    self.stem_controls = WindowsStemControls(self.winfo_id()).__enter__()
+                except StemControlsError as exc:
+                    self.notice.set(f"{exc} Use the on-screen controls.")
+                else:
+                    options = replace(options, stem=stem_mode)
         self._request("manual" if manual else "start", options)
+
+    def _selected_voice(self):
+        label = self.access["voice"].get()
+        return self.offline_voice_ids.get(label) if self.offline else label
+
+    def _select_offline_voice(self, voice):
+        label = next((label for label, value in self.offline_voice_ids.items() if value == voice),
+                     DEFAULT_OFFLINE_VOICE_LABEL)
+        self.access["voice"].set(label)
+
+    def _load_offline_voices(self, data):
+        choices, saved_voice, saved_speed = data
+        current = self._selected_voice() if self.offline_voices_loaded else saved_voice
+        self.offline_voice_ids = {DEFAULT_OFFLINE_VOICE_LABEL: None, **choices}
+        self.offline_voice_menu.configure(values=list(self.offline_voice_ids))
+        self._select_offline_voice(current)
+        if not self.offline_voices_loaded and saved_speed is not None:
+            self.access["speed"].set(str(saved_speed))
+        self.offline_voices_loaded = True
+
+    def _preview_voice(self):
+        try:
+            settings = self._selected_audio()
+            speed = float(self.access["speed"].get())
+        except ValueError as exc:
+            self.voice_status.set(str(exc))
+            return
+        self.voice_status.set("Preparing private voice sample…")
+        self._request("voice_preview", (settings, self._selected_voice(), speed))
 
     def _maybe_auto_start(self):
         """Start listening once, without a click, as soon as offline mode has all three routes."""
@@ -546,6 +668,79 @@ class Dashboard(ctk.CTk):
             self._request("tone", (self._selected_audio(), route))
         except ValueError as exc:
             self.notice.set(str(exc))
+
+    def _close_stem_controls(self):
+        if self.stem_controls is not None:
+            self.stem_controls.close()
+            self.stem_controls = None
+        self.stem_token = None
+        self.stem_counter.reset()
+
+    def _test_stems(self):
+        if self.busy or self.closing:
+            return
+        try:
+            self.stem_controls = WindowsStemControls(self.winfo_id()).__enter__()
+            self.stem_controls.arm()
+        except StemControlsError as exc:
+            self._close_stem_controls()
+            self.stem_test_status.set(str(exc))
+            return
+        self.busy = "stem_test"
+        self.stem_test_counted = self.decide_with.get() == AIRPODS_STEM_REVIEW
+        self.stem_test_missing = {1, 2} if self.stem_test_counted else {1, 2, 3}
+        self.stem_test_deadline = monotonic() + 25
+        self._sync_buttons()
+        if self.stem_test_counted:
+            self.stem_test_status.set("Squeeze once and wait for the result. Then try two squeezes about one second apart.")
+        else:
+            self.stem_test_status.set("Press the AirPods stem once, twice, and three times in separate bursts.")
+
+    def _finish_stem_test(self, message):
+        self._close_stem_controls()
+        self.busy = ""
+        self._sync_buttons()
+        self.stem_test_status.set(message)
+
+    def _poll_stems(self):
+        if self.stem_controls is None:
+            return
+        press = self.stem_controls.poll()
+        testing = self.busy == "stem_test"
+        counted = (self.stem_test_counted if testing else self.stem_token is not None
+                   and self.decide_with.get() == AIRPODS_STEM_REVIEW)
+        if counted:
+            now = monotonic()
+            count = self.stem_counter.poll(press, now)
+            if count is not None and count not in (1, 2):
+                status = self.stem_test_status if testing else self.notice
+                status.set("Use one squeeze or two squeezes about one second apart.")
+            press = StemPress(count - 1, now) if count in (1, 2) else None
+        if testing:
+            if press is not None:
+                count = press.option + 1
+                self.stem_test_missing.discard(count)
+                if not self.stem_test_missing:
+                    mode = AIRPODS_STEM_REVIEW if counted else AIRPODS_STEM
+                    self.decide_with.set(mode)
+                    self._finish_stem_test(f"Received all test patterns. {mode} is selected. "
+                                           "Go to Communication and start listening.")
+                    return
+                remaining = ", ".join(str(value) for value in sorted(self.stem_test_missing))
+                self.stem_test_status.set(f"Received pattern {count}. Still waiting for {remaining}.")
+            if monotonic() >= self.stem_test_deadline:
+                if counted and 1 not in self.stem_test_missing:
+                    self._finish_stem_test("One squeeze works. You can reject with the AirPods and confirm on screen. "
+                                           "Run the test again to check two squeezes about one second apart.")
+                elif 1 not in self.stem_test_missing:
+                    self.decide_with.set(AIRPODS_STEM_SCAN)
+                    self._finish_stem_test("Single press works. AirPods single-press scan is selected. "
+                                           "Go to Communication and start listening.")
+                else:
+                    self._finish_stem_test("NV1 did not receive a single press. "
+                                           "Close other media apps, reconnect the AirPods, and try again.")
+        elif press is not None and self.stem_token is not None:
+            self._submit(self.stem_token, press)
 
     def _test_mic(self):
         try:
@@ -576,6 +771,11 @@ class Dashboard(ctk.CTk):
         data = profile or Profile()
         for variable, value in zip(self.profile_switches, (data.enabled, data.learn_confirmed, data.share_context)):
             variable.set(value)
+        count = len(data.confirmed_examples)
+        confirmations = sum(example.confirmations for example in data.confirmed_examples)
+        self.memory_summary.configure(text=(
+            f"Saved patterns: {count}  ·  Confirmations: {confirmations}" if count else "No saved speech patterns"
+        ))
         for name, widget in self.hints.items():
             widget.delete("1.0", "end")
             widget.insert("1.0", "\n".join(_encode_mapping(value) for value in getattr(data, name)))
@@ -583,26 +783,40 @@ class Dashboard(ctk.CTk):
         self.examples.insert("1.0", mapping_lines(data))
         if profile is not None:
             for name, value in (
-                ("language", data.preferred_language), ("voice", data.voice), ("speed", data.voice_speed),
+                ("language", data.preferred_language), ("speed", data.voice_speed),
                 ("sensitivity", data.accessibility.gesture_sensitivity), ("silence", data.accessibility.silence_seconds),
                 ("gain", data.accessibility.mic_gain), ("deadline", data.accessibility.confirmation_seconds),
             ):
                 if value is not None:
                     self.access[name].set(str(value))
+            if not self.offline and data.voice is not None:
+                self.access["voice"].set(data.voice)
 
     def _save_profile(self):
         try:
             enabled, learn, share = (variable.get() for variable in self.profile_switches)
+            examples = parse_mappings(self.examples.get("1.0", "end-1c"))
+            previous_counts = {
+                (example.transcript, example.sentence, example.language): example.confirmations
+                for example in (self.profile.confirmed_examples if self.profile else ())
+            }
+            for mapping in examples:
+                key = (mapping["transcript"], mapping["sentence"], mapping["language"])
+                mapping["confirmations"] = previous_counts.get(key, 1)
+            previous = self.profile or Profile()
+            voice = self._selected_voice()
             values = {
                 "enabled": enabled, "learn_confirmed": enabled and learn, "share_context": enabled and share,
                 "preferred_language": self.access["language"].get().strip().lower() or None,
-                "voice": self.access["voice"].get(), "voice_speed": float(self.access["speed"].get()),
+                "voice": previous.voice if self.offline else voice,
+                "offline_voice": voice if self.offline else previous.offline_voice,
+                "voice_speed": float(self.access["speed"].get()),
                 "accessibility": {
                     "confirmation_seconds": float(self.access["deadline"].get()),
                     "gesture_sensitivity": float(self.access["sensitivity"].get()),
                     "silence_seconds": float(self.access["silence"].get()), "mic_gain": float(self.access["gain"].get()),
                 },
-                "confirmed_examples": parse_mappings(self.examples.get("1.0", "end-1c")),
+                "confirmed_examples": examples,
             }
             for name, widget in self.hints.items():
                 values[name] = [_decode_mapping(line) for line in widget.get("1.0", "end-1c").splitlines() if line.strip()]
@@ -625,14 +839,17 @@ class Dashboard(ctk.CTk):
             self.sent = None
         self.view = view
         self.state_label.configure(text=STATE_LABEL[view.state])
+        self.state_indicator.configure(fg_color=STATE_ACCENT.get(view.state, MUTED))
         render_text(self.transcript, view.transcript or "Waiting for speech…")
-        current = len(view.ranked_options) - len(view.alternatives) - 1 if view.candidate else -1
+        current = view.active_option
         for index, (title, heading, option) in enumerate(self.option_rows):
             active = index == current
             heading.configure(text=f"{title} · Current preview" if active else title,
-                              text_color=CYAN if active else MUTED)
-            option.configure(border_color=CYAN if active else EDGE)
+                              text_color=ACCENT if active else MUTED)
+            option.configure(border_color=ACCENT if active else EDGE, fg_color=ACTIVE_FIELD if active else FIELD)
             render_text(option, view.ranked_options[index] if index < len(view.ranked_options) else "—")
+            action = "Replay" if active else "Preview"
+            self.option_buttons[index].configure(text=f"{action} · {index + 1}")
         new_turn = view.state in (
             State.LISTENING, State.RECORDING, State.TRANSCRIBING, State.RECONSTRUCTING,
             State.GENERATING_AUDIO, State.PRIVATE_PLAYBACK, State.AWAITING_CONFIRMATION,
@@ -643,7 +860,10 @@ class Dashboard(ctk.CTk):
             self.public_value = "Delivered"
         elif new_turn or view.state is State.ERROR:
             self.public_value = "Locked"
-        self.public_label.configure(text=f"{'Simulated speakers' if self.demo else 'Speakers'} · {self.public_value}")
+        self.public_label.configure(
+            text=f"{'Simulated speakers' if self.demo else 'Speakers'} · {self.public_value}",
+            text_color={"Playing": ORANGE, "Delivered": ACCENT}.get(self.public_value, MUTED),
+        )
         latency = "—" if view.processing_seconds is None else f"{view.processing_seconds:.2f} s"
         self.latency_label.configure(text=f"Processing · {latency}")
         stages = dict(view.stage_seconds)
@@ -667,14 +887,45 @@ class Dashboard(ctk.CTk):
         token = self.view.confirmation
         seconds = max(0.0, token.expires_at - monotonic()) if token is not None else 0.0
         enabled = token is not None and token != self.sent and seconds > 0 and self.busy in ("manual", "start")
+        sequential = self.decide_with.get() == AIRPODS_STEM_REVIEW
         if self.gate_controls != (token, enabled):
             self.gate_controls = token, enabled
             set_enabled(self.confirm, enabled, primary=True)
             set_enabled(self.reject, enabled)
             self.confirm.configure(command=lambda captured=token: self._submit(captured, Decision.CONFIRM))
             self.reject.configure(command=lambda captured=token: self._submit(captured, Decision.REJECT))
+            for index, control in enumerate(self.option_buttons):
+                set_enabled(control, enabled and not sequential and index in self.view.available_options)
+                control.configure(command=lambda captured=token, choice=index: self._submit(captured, choice))
+        arm_token = token if enabled else None
+        if (self.stem_controls is not None and self.busy != "stem_test"
+                and self.stem_token != arm_token):
+            self.stem_controls.disarm()
+            self.stem_counter.reset()
+            self.stem_token = None
+            if arm_token is not None:
+                try:
+                    self.stem_controls.arm()
+                except StemControlsError as exc:
+                    self._close_stem_controls()
+                    self.mode.set(BUTTONS_LABEL)
+                    self.notice.set(f"{exc} Use the on-screen controls.")
+                else:
+                    self.stem_token = arm_token
         if enabled:
-            gate = f"Your decision · {seconds:.0f} s"
+            stem_option = self.view.stem_confirmation_option
+            if self.stem_token is not None and sequential:
+                if self.stem_counter.count:
+                    gate = f"Presses received: {self.stem_counter.count} · {seconds:.0f} s"
+                else:
+                    gate = f"1 squeeze to reject · 2 spaced squeezes to speak · {seconds:.0f} s"
+            elif self.stem_token is not None and self.decide_with.get() == AIRPODS_STEM_SCAN:
+                gate = ("Press once to choose · options advance automatically" if stem_option is None
+                        else f"Press once again to speak · {seconds:.0f} s")
+            elif self.stem_token is not None and stem_option is not None:
+                gate = f"Repeat press pattern {stem_option + 1} to speak · {seconds:.0f} s"
+            else:
+                gate = f"Your decision · {seconds:.0f} s"
         elif token is not None and token == self.sent:
             gate = "Decision sent"
         else:
@@ -682,10 +933,23 @@ class Dashboard(ctk.CTk):
         if gate != self.gate_label.cget("text"):
             self.gate_label.configure(text=gate)
 
-    def _submit(self, token, decision):
+    def _submit(self, token, decision: Decision | int | StemPress):
         if (token is None or token == self.sent or token != self.view.confirmation
                 or monotonic() >= token.expires_at or self.busy not in ("start", "manual")):
             return
+        mode = self.decide_with.get()
+        if type(decision) is int and (mode == AIRPODS_STEM_REVIEW or decision not in self.view.available_options):
+            return
+        if isinstance(decision, StemPress):
+            if token != self.stem_token:
+                return
+            if mode == AIRPODS_STEM_SCAN and decision.option != 0:
+                return
+            if mode == AIRPODS_STEM_REVIEW and decision.option not in (0, 1):
+                return
+            if mode == AIRPODS_STEM and decision.option not in self.view.available_options:
+                self.notice.set(f"Option {decision.option + 1} is unavailable for this turn.")
+                return
         self.sent = token
         if self.demo:
             self._demo_decision(decision)
@@ -701,6 +965,12 @@ class Dashboard(ctk.CTk):
 
     def _key_down(self, event):
         key = event.keysym.lower()
+        digit = key.removeprefix("kp_")
+        if self.visible_page == "Communication" and digit in ("1", "2", "3") and not event.state & 0x0C:
+            if key not in self.held_keys:
+                self.held_keys.add(key)
+                self._submit(self.view.confirmation, int(digit) - 1)
+            return "break"
         if self.access["shortcut"].get() == "F8 / F9":
             keys = ("f8", "f9")
         elif event.state & 4:
@@ -729,6 +999,8 @@ class Dashboard(ctk.CTk):
                 self._apply_view(value)
             elif name == "devices":
                 self._new_devices(value)
+            elif name == "offline_voices":
+                self._load_offline_voices(value)
             elif name == "cameras":
                 values = ["Off", *(f"Camera {index}" for index in value)]
                 self.camera_menu.configure(values=values)
@@ -740,11 +1012,15 @@ class Dashboard(ctk.CTk):
             elif name == "mode":
                 self.mode.set(value)
             elif name in ("notice", "error"):
-                self.notice.set(value)
+                status = self.voice_status if self.busy == "voice_preview" else self.notice
+                status.set(value)
             elif name == "finished":
                 self.busy = ""
                 self._sync_buttons()
+                if value == "voice_preview" and self.stop_event.is_set():
+                    self.voice_status.set("Voice sample cancelled.")
                 if value in ("start", "manual"):
+                    self._close_stem_controls()
                     if self.stop_event.is_set():
                         self.public_value = "Locked"
                         self._apply_view(WorkflowView())
@@ -754,7 +1030,9 @@ class Dashboard(ctk.CTk):
                 if value == "devices":
                     self._maybe_auto_start()
         self._update_gate()
+        self._poll_stems()
         if not self.process.is_alive():
+            self._close_stem_controls()
             self.busy = "offline"
             self._sync_buttons()
             self.notice.set("The audio process exited. Restart the dashboard to reconnect.")
@@ -763,15 +1041,19 @@ class Dashboard(ctk.CTk):
         self.poll_handle = self.after(35, self._poll)
 
     def _meter(self, value):
-        if not self.demo and not value and self.view.state not in (State.LISTENING, State.RECORDING):
-            self.meter.history = [0.0] * len(self.meter.history)
         self.meter.sample(value)
         self.peak_label.configure(text=f"{20 * log10(value):.0f} dBFS" if value > 0 else "— dBFS")
 
     def stop_session(self, *_):
-        if not self.demo and self.busy in ("calibrate", "cameras", "mic_test"):
+        if self.busy == "stem_test":
+            self._finish_stem_test("AirPods button test cancelled.")
+            return
+        if not self.demo and self.busy in ("calibrate", "cameras", "mic_test", "voice_preview"):
             self.stop_event.set()
-            self.notice.set("Cancelling the device check…")
+            if self.busy == "voice_preview":
+                self.voice_status.set("Cancelling the voice sample…")
+            else:
+                self.notice.set("Cancelling the device check…")
             return
         if self.busy not in ("start", "manual"):
             return
@@ -798,7 +1080,6 @@ class Dashboard(ctk.CTk):
         self._sync_buttons()
         self.notice.set("Simulated session. Use the confirmation controls to try the workflow.")
         self._apply_view(WorkflowView(state=State.RECORDING))
-        self.meter.history = [0.018 + 0.26 * abs(sin(index * 0.44)) ** 2 for index in range(64)]
         self._meter(0.08)
         self.demo_callbacks.append(self.after(450, self._demo_transcribe))
 
@@ -808,18 +1089,19 @@ class Dashboard(ctk.CTk):
         self.demo_callbacks.append(self.after(400, self._demo_reconstruct))
 
     def _demo_reconstruct(self):
-        self._apply_view(WorkflowView(state=State.RECONSTRUCTING, transcript=DEMO_TRANSCRIPT))
+        candidates = (DEMO_MILK, DEMO_COFFEE, DEMO_ALTERNATE)
         if self.demo_memory:
-            candidates = self.demo_memory, DEMO_MILK if self.demo_memory == DEMO_COFFEE else DEMO_COFFEE
-        else:
-            candidates = DEMO_MILK, DEMO_COFFEE
-        self.demo_callbacks.append(self.after(450, lambda: self._demo_preview(*candidates)))
+            candidates = (self.demo_memory, *(item for item in candidates if item != self.demo_memory))
+        self._apply_view(WorkflowView(state=State.RECONSTRUCTING, transcript=DEMO_TRANSCRIPT,
+                                     ranked_options=candidates, available_options=(0, 1, 2)))
+        self.demo_callbacks.append(self.after(450, lambda: self._demo_preview(0, (0, 1, 2))))
 
-    def _demo_preview(self, sentence, *alternatives):
-        self._apply_view(WorkflowView(
-            state=State.PRIVATE_PLAYBACK, transcript=DEMO_TRANSCRIPT,
-            candidate=sentence, alternatives=alternatives,
-            ranked_options=self.view.ranked_options or (sentence, *alternatives),
+    def _demo_preview(self, index, available):
+        options = self.view.ranked_options
+        self._apply_view(replace(
+            self.view, state=State.PRIVATE_PLAYBACK, confirmation=None, candidate=options[index],
+            alternatives=tuple(options[other] for other in available if other != index),
+            available_options=available, active_option=index,
         ))
         self.demo_callbacks.append(self.after(650, self._demo_enable_confirmation))
 
@@ -840,24 +1122,28 @@ class Dashboard(ctk.CTk):
             self.demo_callbacks.append(self.after(250, lambda: self._demo_countdown(token)))
 
     def _demo_decision(self, decision):
-        if decision is Decision.CONFIRM:
+        if type(decision) is int:
+            self._demo_preview(decision, self.view.available_options)
+        elif decision is Decision.CONFIRM:
             self._apply_view(replace(self.view, state=State.PUBLIC_PLAYBACK, confirmation=None))
             self.demo_callbacks.append(self.after(900, lambda: self._finish_demo(
                 "Simulated speaker delivery complete.", delivered=True,
             )))
-        elif self.view.alternatives:
-            self._demo_preview(*self.view.alternatives)
         else:
-            self._finish_demo("Simulated clarification requested.")
+            available = tuple(index for index in self.view.available_options if index != self.view.active_option)
+            if available:
+                self._demo_preview(available[0], available)
+            else:
+                self._finish_demo("Simulated clarification requested.")
 
     def _finish_demo(self, message, *, delivered=False):
         self.busy = ""
         self.public_value = "Delivered" if delivered else "Locked"
         self._cancel_demo_callbacks()
-        self.meter.history = [0.0] * 64
         self._meter(0)
         if delivered:
             self.demo_memory = self.view.candidate
+            self.memory_summary.configure(text="1 simulated speech pattern")
             render_text(
                 self.examples,
                 f"{DEMO_TRANSCRIPT} → {self.demo_memory}\n\nSimulated memory clears when the demo closes.",
@@ -875,6 +1161,7 @@ class Dashboard(ctk.CTk):
         if self.closing:
             return
         self.closing = True
+        self._close_stem_controls()
         if self.demo:
             self._cancel_demo_callbacks()
             self.destroy()
@@ -906,10 +1193,14 @@ def main(argv=None):
     modes.add_argument("--demo", action="store_true", help="Show clearly labeled simulated speech and device state.")
     modes.add_argument("--offline", action="store_true",
                        help="Real microphone with local models only. Listening starts automatically.")
+    parser.add_argument("--airpods-stem", action="store_true",
+                        help="Open the AirPods button test in offline mode and wait to start listening.")
     args = parser.parse_args(argv)
+    if args.airpods_stem and not args.offline:
+        parser.error("--airpods-stem requires --offline")
     ctk.set_appearance_mode("dark")
     try:
-        Dashboard(demo=args.demo, offline=args.offline).mainloop()
+        Dashboard(demo=args.demo, offline=args.offline, airpods_stem=args.airpods_stem).mainloop()
     except TclError as exc:
         parser.exit(1, f"Dashboard could not open Tk. Use Windows Python with Tcl/Tk available. {exc}\n")
     return 0

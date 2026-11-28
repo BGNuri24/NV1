@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([switch]$Demo, [switch]$Offline, [switch]$Check)
+param([switch]$Demo, [switch]$Offline, [switch]$Check, [switch]$AirPodsStem)
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
@@ -10,6 +10,10 @@ if (!(Test-Path -LiteralPath $python -PathType Leaf)) {
 }
 if ($Demo -and $Offline) {
     [Console]::Error.WriteLine('Choose either -Demo or -Offline.')
+    exit 1
+}
+if ($AirPodsStem -and !$Offline) {
+    [Console]::Error.WriteLine('-AirPodsStem requires -Offline.')
     exit 1
 }
 if ($Offline) {
@@ -25,8 +29,9 @@ try {
         $checkImports = 'import tkinter; tkinter.Tcl(); import interface.dashboard'
         $models = @()
         if ($Offline) {
-            $checkImports += '; import onnxruntime, faster_whisper, llama_cpp, comtypes'
-            $models = @('.tools\silero_vad.onnx', '.tools\whisper-small.en\model.bin', '.tools\qwen2.5-1.5b-instruct-q4_k_m.gguf')
+            $checkImports += '; import onnxruntime, faster_whisper, llama_cpp, comtypes, kokoro_onnx, winrt.windows.media.interop'
+            $models = @('.tools\silero_vad.onnx', '.tools\whisper-small.en\model.bin', '.tools\qwen2.5-1.5b-instruct-q4_k_m.gguf',
+                        '.tools\kokoro-v1.0.int8.onnx', '.tools\voices-v1.0.bin')
         } elseif (!$Demo) {
             $checkImports += '; import cv2, mediapipe, onnxruntime'
             $models = @('.tools\face_landmarker.task', '.tools\silero_vad.onnx')
@@ -44,6 +49,7 @@ try {
         $arguments = @('main.py', 'dashboard')
         if ($Demo) { $arguments += '--demo' }
         if ($Offline) { $arguments += '--offline' }
+        if ($AirPodsStem) { $arguments += '--airpods-stem' }
         & $python @arguments
         exit $LASTEXITCODE
     }

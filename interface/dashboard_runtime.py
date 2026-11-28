@@ -2,7 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import isfinite, log10
 from queue import Empty
 from threading import Event, Thread
@@ -19,8 +19,9 @@ from config import (
     VAD_MODEL, AudioSettings, GestureSettings, ListeningSettings, MotionSettings, OfflineSettings,
     ReconstructionSettings, SynthesisSettings, TranscriptionSettings,
 )
-from core.workflow import CommunicationWorkflow, Confirmation, Decision, State
+from core.workflow import CommunicationWorkflow, Confirmation, Decision, State, StemMode
 from interface.gesture_controls import GestureControls, calibrate
+from interface.stem_controls import StemPress
 from personalization.profile import ProfileError, ProfileStore
 from personalization.retrieval import Personalization
 from vision.airpods_motion import AirPodsMotion
@@ -29,7 +30,11 @@ from vision.gestures import MAX_GAP, GestureTracker, Pose
 
 BUTTONS_LABEL = "Offline test · decide with the Confirm and Reject buttons"
 MOTION_LABEL = "Offline test · decide with an AirPods nod or shake"
-# Local models are large. Each worker process loads them once and reuses them across sessions.
+STEM_LABEL = "Offline test · AirPods stem presses or buttons"
+STEM_SCAN_LABEL = "Offline test · AirPods single-press scan or buttons"
+STEM_REVIEW_LABEL = "Offline test · AirPods sequential review or buttons"
+STEM_SCAN_SECONDS = 6.0
+# Keep the recognition and reconstruction models across voice changes.
 _local_providers: dict[OfflineSettings, tuple] = {}
 
 
@@ -48,26 +53,30 @@ class SessionOptions:
     personalize: bool
     offline: bool = False
     motion: MotionSettings | None = None
+    stem: StemMode | None = None
 
 
 def _local(settings: OfflineSettings) -> tuple:
     """Build the offline transcriber, reconstructor and synthesizer. Imports stay lazy for cloud users."""
-    if settings not in _local_providers:
+    from ai.local_synthesis import offline_synthesizer
+
+    model_settings = replace(settings, voice=None, voice_speed=1.0)
+    if model_settings not in _local_providers:
         from ai.local_reconstruction import LocalLlamaReconstructor
-        from ai.local_synthesis import WindowsSapiSynthesizer
         from ai.local_transcription import LocalWhisperTranscriber
 
-        transcriber = LocalWhisperTranscriber(settings)
-        reconstructor = LocalLlamaReconstructor(settings)
-        synthesizer = WindowsSapiSynthesizer(settings.voice)
+        transcriber = LocalWhisperTranscriber(model_settings)
+        reconstructor = LocalLlamaReconstructor(model_settings)
         # The microphone can open before the models are needed for the first utterance.
-        _local_providers[settings] = transcriber, reconstructor, synthesizer
-    return _local_providers[settings]
+        _local_providers[model_settings] = transcriber, reconstructor
+    return (*_local_providers[model_settings], offline_synthesizer(settings.voice, settings.voice_speed))
 
 
 def _providers(options: "SessionOptions") -> tuple:
     if options.offline:
-        return _local(OfflineSettings.load())
+        settings = OfflineSettings.load()
+        speed = options.voice_speed if options.voice_speed is not None else 1.0
+        return _local(replace(settings, voice=options.voice or settings.voice, voice_speed=speed))
     if not all(options.consent):
         raise ValueError("Enable all three cloud processing permissions in Devices to start.")
     asr, reconstruction, synthesis = options.consent
@@ -120,13 +129,19 @@ def _cameras(stop) -> list[int]:
     return cameras
 
 
-def _decide(workflow, controls, decisions, stop) -> None:
+def _decide(workflow, controls, decisions, stop, *, stem_mode: StemMode | None = None) -> None:
     """Resolve only commands attached to the currently pending preview."""
     while (token := workflow.pending_confirmation) is not None:
+        scan_unselected = stem_mode is StemMode.SCAN and workflow.view().stem_confirmation_option is None
+        if scan_unselected:
+            scan_until = min(monotonic() + STEM_SCAN_SECONDS, token.expires_at - 0.05)
         if controls is not None:
             controls.arm(token)
         try:
             while not stop.is_set() and workflow.pending_confirmation == token:
+                if scan_unselected and monotonic() >= scan_until:
+                    workflow.advance_scan(token)
+                    break
                 try:
                     requested, decision = decisions.get(timeout=0.025)
                 except Empty:
@@ -135,10 +150,31 @@ def _decide(workflow, controls, decisions, stop) -> None:
                         continue
                     requested, decision = event.confirmation, event.decision
                 if requested == token:
+                    by_stem = isinstance(decision, StemPress)
+                    if by_stem and stem_mode is StemMode.REVIEW:
+                        if decision.option not in (0, 1):
+                            continue
+                        decision = (Decision.REJECT, Decision.CONFIRM)[decision.option]
+                    elif by_stem:
+                        view = workflow.view()
+                        if stem_mode is None:
+                            continue
+                        selected = view.stem_confirmation_option
+                        if stem_mode is StemMode.SCAN and decision.option != 0:
+                            continue
+                        option = view.active_option if stem_mode is StemMode.SCAN else decision.option
+                        if option not in view.available_options:
+                            continue
+                        decision = Decision.CONFIRM if option == selected else option
+                    elif stem_mode is StemMode.REVIEW and type(decision) is int:
+                        continue
                     if controls is not None:
                         controls.disarm()
                     if not stop.is_set():
-                        workflow.decide(requested, decision)
+                        if type(decision) is int:
+                            workflow.select_option(requested, decision, by_stem=by_stem)
+                        else:
+                            workflow.decide(requested, decision)
                     break
         finally:
             if controls is not None:
@@ -182,10 +218,11 @@ def _session(options: SessionOptions, manual: bool, decisions, events, stop, neu
     audio = AudioSession(options.audio, meter=meter)
     audio.microphone()
     audio.output_routes()
-    personal = Personalization(ProfileStore()) if options.personalize else None
+    personal = Personalization(ProfileStore(), local=options.offline) if options.offline or options.personalize else None
+    stem_mode = options.stem if options.offline else None
     workflow = CommunicationWorkflow(
         audio, transcriber, reconstructor, synthesizer, confirmation_seconds=options.confirmation_seconds,
-        personalization=personal, expose_details=True,
+        personalization=personal, expose_details=True, stem_mode=stem_mode,
     )
     finished = Event()
 
@@ -207,7 +244,7 @@ def _session(options: SessionOptions, manual: bool, decisions, events, stop, neu
     with ExitStack() as stack:
         controls = None
         calibration = None
-        if options.motion is not None and not stop.is_set():
+        if options.motion is not None and stem_mode is None and not stop.is_set():
             try:
                 motion = stack.enter_context(AirPodsMotion(options.motion))
             except CameraError as exc:
@@ -228,7 +265,9 @@ def _session(options: SessionOptions, manual: bool, decisions, events, stop, neu
                 stack.close()
                 notify(f"{exc} Manual confirmation is available.")
         if options.offline:
-            events.put(("mode", MOTION_LABEL if controls is not None and options.motion is not None else BUTTONS_LABEL))
+            mode = {StemMode.PATTERNS: STEM_LABEL, StemMode.SCAN: STEM_SCAN_LABEL,
+                    StemMode.REVIEW: STEM_REVIEW_LABEL}.get(stem_mode, BUTTONS_LABEL)
+            events.put(("mode", mode))
         observer = Thread(target=observe, name="dashboard-telemetry", daemon=True)
         observer.start()
         try:
@@ -242,7 +281,7 @@ def _session(options: SessionOptions, manual: bool, decisions, events, stop, neu
                     calibration = None
                     if options.offline and controls is not None:
                         events.put(("mode", MOTION_LABEL))
-                _decide(workflow, controls, decisions, stop)
+                _decide(workflow, controls, decisions, stop, stem_mode=stem_mode)
                 view = workflow.view()
                 events.put(("view", view))
                 if view.message:
@@ -273,6 +312,16 @@ def worker(requests, decisions, events, stop) -> None:
         try:
             if command == "devices":
                 devices = [device for device in list_devices() if device.selectable]
+                if data:
+                    from ai.local_synthesis import offline_voice_choices
+
+                    try:
+                        profile = ProfileStore().read()
+                    except ProfileError as exc:
+                        profile = None
+                        events.put(("error", str(exc)))
+                    events.put(("offline_voices", (offline_voice_choices(), profile.offline_voice if profile else None,
+                                                    profile.voice_speed if profile else None)))
                 events.put(("devices", (devices, AudioSettings.load())))
             elif command == "cameras":
                 events.put(("cameras", _cameras(stop)))
@@ -299,6 +348,15 @@ def worker(requests, decisions, events, stop) -> None:
                         peak = float(abs(clip.samples).max())
                         text = f"Microphone peak {20 * log10(peak):.0f} dBFS." if peak > 0 else "No signal in the test clip."
                         events.put(("notice", text))
+            elif command == "voice_preview":
+                from ai.local_synthesis import offline_synthesizer
+
+                settings, voice, speed = data
+                if not stop.is_set():
+                    synthesizer = offline_synthesizer(voice or OfflineSettings.load().voice, speed)
+                    _speak_privately(AudioSession(settings), synthesizer, "This is how my voice sounds.", stop)
+                    if not stop.is_set():
+                        events.put(("notice", "Voice sample finished."))
             elif command in ("start", "manual"):
                 _session(data, command == "manual", decisions, events, stop, calibrated.get(data.gestures))
             elif command == "profile_load":

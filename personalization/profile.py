@@ -13,6 +13,7 @@ from config import PROFILE_PATH, SYNTHESIS_VOICES
 
 MAX_EXAMPLES = 250
 MAX_PROFILE_BYTES = 512 * 1024
+MAX_CONFIRMATIONS = 1_000_000
 Hint = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
 ExampleText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
 Language = Annotated[str, StringConstraints(pattern=r"^[a-z]{2}$")]
@@ -30,6 +31,7 @@ class SpeechExample(_ProfileModel):
     transcript: ExampleText
     sentence: ExampleText
     language: Language | None = None
+    confirmations: int = Field(default=1, ge=1, le=MAX_CONFIRMATIONS)
 
 
 class Accessibility(_ProfileModel):
@@ -46,6 +48,7 @@ class Profile(_ProfileModel):
     share_context: bool = False
     preferred_language: Language | Literal["auto"] | None = None
     voice: str | None = None
+    offline_voice: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=180)] | None = None
     voice_speed: float | None = Field(default=None, ge=0.25, le=1.5)
     accessibility: Accessibility = Field(default_factory=Accessibility)
     frequent_words: tuple[Hint, ...] = Field(default=(), max_length=100)
@@ -154,11 +157,27 @@ class ProfileStore:
     def remember(self, transcript: str, sentence: str, language: str | None) -> None:
         if not transcript.strip() or not sentence.strip() or max(len(transcript), len(sentence)) > 1000:
             return
+        profile = self.read()
+        if profile is None or not profile.enabled or not profile.learn_confirmed:
+            return
         example = SpeechExample(transcript=transcript, sentence=sentence, language=language)
         with self._locked():
             profile = self.read()
             if profile is None or not profile.enabled or not profile.learn_confirmed:
                 return
-            examples = tuple(old for old in profile.confirmed_examples if old != example)
-            examples = (*examples[-(MAX_EXAMPLES - 1):], example)
+            key = _example_key(example)
+            examples = []
+            confirmations = 1
+            for old in profile.confirmed_examples:
+                if _example_key(old) == key:
+                    confirmations += old.confirmations
+                else:
+                    examples.append(old)
+            examples = (*examples[-(MAX_EXAMPLES - 1):],
+                        example.model_copy(update={"confirmations": min(confirmations, MAX_CONFIRMATIONS)}))
             self._write(profile.model_copy(update={"confirmed_examples": examples}))
+
+
+def _example_key(example: SpeechExample) -> tuple[str, str, str | None]:
+    return (" ".join(example.transcript.casefold().split()),
+            " ".join(example.sentence.casefold().split()), example.language)

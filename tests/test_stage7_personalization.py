@@ -11,11 +11,12 @@ from uuid import uuid4
 
 import numpy as np
 
+from ai.local_reconstruction import LocalLlamaReconstructor
 from ai.reconstruction import OpenAIReconstructor, ReconstructionInput, ReconstructionResult, Suggestion
 from ai.transcription import Transcript
 from audio.errors import AudioStreamError
 from audio.wav import AudioClip
-from config import ReconstructionSettings
+from config import OfflineSettings, ReconstructionSettings
 from core.workflow import CommunicationWorkflow, Decision, State
 from interface.terminal import main as communicate
 from main import main
@@ -84,6 +85,59 @@ class ProfileTests(unittest.TestCase):
         with self.assertRaisesRegex(ProfileError, "voice") as raised:
             self.store.read(detailed=True)
         self.assertNotIn("private-value", str(raised.exception))
+
+    def test_local_memory_promotes_a_repeated_phrase_without_cloud_sharing(self):
+        self.store.initialize()
+        self.store.authorize(True, learn=True)
+        self.edit(confirmed_examples=[
+            {"transcript": "cof mi", "sentence": "I'd like coffee with milk, please.", "language": "en"},
+        ])
+        query = ReconstructionInput(original_transcript="cof mi", language="en")
+        self.assertEqual(self.store.read().confirmed_examples[0].confirmations, 1)
+        self.assertIsNone(Personalization(self.store, local=True).enrich(query).local_preferred_sentence)
+
+        self.store.remember("Cof  mi", "I'd like coffee with milk, please.", "en")
+        reopened = ProfileStore(self.store.path)
+        self.assertEqual(reopened.read().confirmed_examples[0].confirmations, 2)
+        local = Personalization(reopened, local=True)
+        enriched = local.enrich(query)
+        self.assertEqual(enriched.local_preferred_sentence, "I'd like coffee with milk, please.")
+        self.assertIs(Personalization(reopened).enrich(query), query)
+        self.assertNotIn("local_preferred_sentence", enriched.model_dump_json())
+
+        llm = Mock()
+        llm.create_chat_completion.return_value = {"choices": [{"message": {"content":
+            "1. Could I have coffee with milk?\n2. I'd like coffee with milk, please."
+        }}]}
+        result = LocalLlamaReconstructor(OfflineSettings(), llm=llm).reconstruct(enriched)
+        self.assertEqual([item.proposed_sentence for item in result.suggestions], [
+            "I'd like coffee with milk, please.", "Could I have coffee with milk?",
+        ])
+
+        reopened.remember("cof mi", "Could I have coffee with milk?", "en")
+        self.assertIsNone(local.enrich(query).local_preferred_sentence)
+        reopened.authorize(False)
+        self.assertIs(local.enrich(query), query)
+
+    def test_local_style_uses_distinct_confirmed_sentences_without_reusing_their_facts(self):
+        self.store.initialize()
+        self.store.authorize(True, learn=True)
+        for transcript, sentence in (
+            ("water", "I'd like water, please."),
+            ("phone", "Could you bring my phone, please?"),
+            ("chair", "I'd like the chair, please."),
+            ("door", "I'd like to close the door, please."),
+        ):
+            self.store.remember(transcript, sentence, "en")
+        query = ReconstructionInput(original_transcript="need a blanket", language="en")
+        enriched = Personalization(self.store, local=True).enrich(query)
+        self.assertEqual(len(enriched.local_style), 3)
+        self.assertEqual(enriched.confirmed_speech_patterns, ())
+        self.assertIsNone(enriched.local_preferred_sentence)
+        self.assertNotIn("local_style", enriched.model_dump_json())
+        self.assertEqual(Personalization(self.store, local=True).enrich(
+            query.model_copy(update={"language": "bg"})
+        ).local_style, ())
 
     def test_failed_update_keeps_original_and_removes_temporary_file(self):
         self.store.initialize()

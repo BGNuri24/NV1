@@ -1,6 +1,5 @@
 """Own one communication attempt and the only application gate to public speech."""
 
-from collections import deque
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -11,6 +10,8 @@ from time import monotonic, perf_counter
 from typing import Protocol
 from uuid import UUID, uuid4
 from warnings import warn
+
+import numpy as np
 
 from ai.reconstruction import ReconstructionError, ReconstructionInput, ReconstructionResult, Suggestion
 from ai.synthesis import SynthesisError, Synthesizer
@@ -43,6 +44,12 @@ class Decision(StrEnum):
     REJECT = auto()
 
 
+class StemMode(StrEnum):
+    PATTERNS = auto()
+    SCAN = auto()
+    REVIEW = auto()
+
+
 class Reconstructor(Protocol):
     def reconstruct(self, utterance: ReconstructionInput) -> ReconstructionResult: ...
 
@@ -52,6 +59,7 @@ class Confirmation:
     attempt_id: UUID
     candidate_id: UUID
     expires_at: float
+    preview_id: UUID = field(default_factory=uuid4)
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +73,9 @@ class WorkflowView:
     processing_seconds: float | None = None
     stage_seconds: tuple[tuple[str, float], ...] = ()
     ranked_options: tuple[str, ...] = ()
+    available_options: tuple[int, ...] = ()
+    active_option: int | None = None
+    stem_confirmation_option: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,15 +84,20 @@ class _Preview:
     routes: PlaybackRoutes
     clip: AudioClip
     sentence: str
+    stem_confirmation_option: int | None = None
 
 
 @dataclass(slots=True)
 class _Attempt:
     id: UUID
     stop: Event
-    remaining: deque[Suggestion] = field(default_factory=deque)
+    suggestions: tuple[Suggestion, ...] = ()
+    rejected: set[UUID] = field(default_factory=set)
     question: str | None = None
     transcript: tuple[str, str | None] | None = None
+
+    def available_options(self) -> tuple[int, ...]:
+        return tuple(index for index, item in enumerate(self.suggestions) if item.id not in self.rejected)
 
 
 class _AttemptCancelled(Exception):
@@ -96,6 +112,7 @@ class CommunicationWorkflow:
         *, confirmation_seconds: float = 30, clock: Callable[[], float] = monotonic,
         personalization: Personalization | None = None, expose_details: bool = False,
         timing_clock: Callable[[], float] = perf_counter,
+        stem_mode: StemMode | None = None,
     ) -> None:
         if not isfinite(confirmation_seconds) or not 1 <= confirmation_seconds <= 300:
             raise ValueError("Confirmation time must be between 1 and 300 seconds.")
@@ -108,10 +125,13 @@ class CommunicationWorkflow:
         self._timing_clock = timing_clock
         self._personalization = personalization
         self._expose_details = expose_details
+        self._stem_mode = stem_mode
+        self._option_announcements: dict[int, AudioClip] = {}
         self._transcript = ""
         self._candidate = ""
         self._alternatives: tuple[str, ...] = ()
         self._ranked_options: tuple[str, ...] = ()
+        self._active_option: int | None = None
         self._processing_started: float | None = None
         self._processing_seconds: float | None = None
         self._stage_seconds: dict[str, float] = {}
@@ -140,10 +160,13 @@ class CommunicationWorkflow:
     def view(self) -> WorkflowView:
         with self._lock:
             preview = self._valid_preview_locked()
+            attempt = self._attempt
+            available = attempt.available_options() if self._expose_details and attempt is not None else ()
             return WorkflowView(
                 self._state, self._message, self._transcript, self._candidate, self._alternatives,
                 preview.confirmation if preview is not None else None, self._processing_seconds,
-                tuple(self._stage_seconds.items()), self._ranked_options,
+                tuple(self._stage_seconds.items()), self._ranked_options, available, self._active_option,
+                preview.stem_confirmation_option if preview is not None else None,
             )
 
     def start(self, seconds: float, stop: Event | None = None) -> bool:
@@ -177,6 +200,7 @@ class CommunicationWorkflow:
             self._candidate = ""
             self._alternatives = ()
             self._ranked_options = ()
+            self._active_option = None
             self._processing_seconds = None
             self._processing_started = None
             self._stage_seconds.clear()
@@ -196,19 +220,57 @@ class CommunicationWorkflow:
             self._preview = None
             if decision is Decision.CONFIRM:
                 self._state = State.PUBLIC_PLAYBACK
-            elif attempt.remaining:
-                self._state = State.GENERATING_AUDIO
-                self._candidate = ""
             else:
-                self._finish_locked(State.CLARIFICATION_REQUIRED, attempt.question or "Please say that another way.")
-                return True
+                attempt.rejected.add(preview.confirmation.candidate_id)
+                available = attempt.available_options()
+                if not available:
+                    self._finish_locked(State.CLARIFICATION_REQUIRED,
+                                        attempt.question or "Please say that another way.")
+                    return True
+                next_option = available[0]
+                self._state = State.GENERATING_AUDIO
 
         if decision is Decision.CONFIRM:
             self._run(attempt, lambda: self._deliver(attempt, preview))
         else:
-            routes = preview.routes
-            del preview
-            self._run(attempt, lambda: self._preview_next(attempt, routes))
+            self._run(attempt, lambda: self._preview_option(attempt, preview.routes, next_option))
+        return True
+
+    def select_option(self, confirmation: Confirmation, index: int, *, by_stem: bool = False) -> bool:
+        """Privately preview a ranked option and issue a fresh confirmation after playback."""
+        if type(index) is not int:
+            return False
+        with self._lock:
+            preview = self._valid_preview_locked()
+            if preview is None or confirmation != preview.confirmation:
+                return False
+            attempt = self._attempt
+            assert attempt is not None
+            if index not in attempt.available_options():
+                return False
+            clip = preview.clip if attempt.suggestions[index].id == confirmation.candidate_id else None
+            self._preview = None
+            self._state = State.GENERATING_AUDIO
+        self._run(attempt, lambda: self._preview_option(attempt, preview.routes, index, clip, by_stem=by_stem))
+        return True
+
+    def advance_scan(self, confirmation: Confirmation) -> bool:
+        """Move past an unselected preview without rejecting or broadcasting it."""
+        with self._lock:
+            preview = self._valid_preview_locked()
+            if (self._stem_mode is not StemMode.SCAN or preview is None or preview.confirmation != confirmation
+                    or preview.stem_confirmation_option is not None):
+                return False
+            attempt = self._attempt
+            active = self._active_option
+            assert attempt is not None and active is not None
+            next_option = next((index for index in attempt.available_options() if index > active), None)
+            if next_option is None:
+                self._finish_locked(State.IDLE, "No option selected.")
+                return True
+            self._preview = None
+            self._state = State.GENERATING_AUDIO
+        self._run(attempt, lambda: self._preview_option(attempt, preview.routes, next_option))
         return True
 
     def cancel(self, attempt_id: UUID) -> bool:
@@ -331,38 +393,76 @@ class CommunicationWorkflow:
             if not result.suggestions:
                 self._finish_locked(State.CLARIFICATION_REQUIRED, result.clarification_question or "Please try again.")
                 return
-            attempt.remaining.extend(result.suggestions)
+            attempt.suggestions = result.suggestions
             if self._expose_details:
                 self._ranked_options = tuple(item.proposed_sentence for item in result.suggestions)
             attempt.question = result.clarification_question
             if self._personalization is not None:
                 attempt.transcript = (transcript.text, transcript.language)
             self._state = State.GENERATING_AUDIO
-        self._preview_next(attempt, routes)
+        self._preview_option(attempt, routes, 0)
 
-    def _preview_next(self, attempt: _Attempt, routes: PlaybackRoutes) -> None:
+    def _preview_option(
+        self, attempt: _Attempt, routes: PlaybackRoutes, index: int, clip: AudioClip | None = None,
+        *, by_stem: bool = False,
+    ) -> None:
         with self._lock:
             self._check_locked(attempt, State.GENERATING_AUDIO)
-            suggestion = attempt.remaining.popleft()
+            suggestion = attempt.suggestions[index]
+            if self._expose_details or self._stem_mode is not None:
+                self._active_option = index
             if self._expose_details:
                 self._candidate = suggestion.proposed_sentence
-                self._alternatives = tuple(item.proposed_sentence for item in attempt.remaining)
-        with self._measure("synthesis"):
-            synthesized = self._synthesizer.synthesize(suggestion.proposed_sentence, attempt.stop)
-            clip = AudioClip(synthesized.samples.copy(), synthesized.sample_rate)
-            clip.samples.setflags(write=False)
+                self._alternatives = tuple(attempt.suggestions[other].proposed_sentence
+                                           for other in attempt.available_options() if other != index)
+        if clip is None:
+            with self._measure("synthesis"):
+                synthesized = self._synthesizer.synthesize(suggestion.proposed_sentence, attempt.stop)
+                clip = AudioClip(synthesized.samples.copy(), synthesized.sample_rate)
+                clip.samples.setflags(write=False)
+        private_clip = clip
+        stem_confirmation = None
+        if self._stem_mode is not None:
+            stem_confirmation = index if by_stem else None
+            private_clip = self._with_stem_cues(attempt, clip, index, by_stem)
         with self._lock:
             self._check_locked(attempt, State.GENERATING_AUDIO)
             if self._processing_started is not None and self._processing_seconds is None:
                 self._processing_seconds = self._timing_clock() - self._processing_started
         self._advance(attempt, State.GENERATING_AUDIO, State.PRIVATE_PLAYBACK)
         with self._measure("private_playback"):
-            self._audio.play_preview(routes, clip, attempt.stop)
+            self._audio.play_preview(routes, private_clip, attempt.stop)
         with self._lock:
             self._check_locked(attempt, State.PRIVATE_PLAYBACK)
-            confirmation = Confirmation(attempt.id, suggestion.id, self._clock() + self._confirmation_seconds)
-            self._preview = _Preview(confirmation, routes, clip, suggestion.proposed_sentence)
+            seconds = self._confirmation_seconds
+            if self._stem_mode is StemMode.REVIEW:
+                seconds = max(5.0, seconds)
+            confirmation = Confirmation(attempt.id, suggestion.id, self._clock() + seconds)
+            self._preview = _Preview(confirmation, routes, clip, suggestion.proposed_sentence, stem_confirmation)
             self._state = State.AWAITING_CONFIRMATION
+
+    def _with_stem_cues(self, attempt: _Attempt, clip: AudioClip, index: int, by_stem: bool) -> AudioClip:
+        patterns = ("once", "twice", "three times")
+        if self._stem_mode is StemMode.REVIEW:
+            prompt = None
+        elif self._stem_mode is StemMode.SCAN:
+            prompt = "Press once again to speak." if by_stem else "Press once to choose this option."
+        elif by_stem:
+            prompt = f"Press {patterns[index]} again to speak."
+        else:
+            choices = ", or ".join(f"{patterns[option]} for option {option + 1}"
+                                   for option in attempt.available_options())
+            prompt = f"Press {choices}."
+        intro = self._option_announcements.get(index)
+        if intro is None:
+            intro = self._synthesizer.synthesize(f"Option {index + 1}.", attempt.stop)
+            self._option_announcements[index] = intro
+        channels = clip.samples.shape[1]
+        samples = [intro.for_playback(clip.sample_rate, channels), clip.samples]
+        if prompt is not None:
+            outro = self._synthesizer.synthesize(prompt, attempt.stop)
+            samples.append(outro.for_playback(clip.sample_rate, channels))
+        return AudioClip(np.concatenate(samples), clip.sample_rate)
 
     def _deliver(self, attempt: _Attempt, preview: _Preview) -> None:
         with self._lock:
