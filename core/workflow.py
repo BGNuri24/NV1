@@ -15,11 +15,14 @@ from ai.synthesis import SynthesisError, Synthesizer
 from ai.transcription import Transcriber, TranscriptionError
 from audio.errors import AudioError
 from audio.session import AudioSession, PlaybackRoutes, validate_record_seconds
+from audio.vad import VoiceDetector
 from audio.wav import AudioClip
+from config import ListeningSettings
 
 
 class State(StrEnum):
     IDLE = auto()
+    LISTENING = auto()
     RECORDING = auto()
     TRANSCRIBING = auto()
     RECONSTRUCTING = auto()
@@ -106,14 +109,31 @@ class CommunicationWorkflow:
     def start(self, seconds: float, stop: Event | None = None) -> bool:
         """Start one bounded recording from idle. Keep the calling thread on the audio stack."""
         validate_record_seconds(seconds)
+        return self._start_capture(
+            stop, State.RECORDING, lambda attempt: self._audio.record_until(attempt.stop, seconds),
+        )
+
+    def start_listening(self, detector: VoiceDetector, settings: ListeningSettings, stop: Event) -> bool:
+        """Capture at most one automatically detected utterance in an authorized session."""
+        def capture(attempt: _Attempt) -> AudioClip:
+            return self._audio.listen_for_speech(
+                attempt.stop, detector, settings,
+                lambda: self._advance(attempt, State.LISTENING, State.RECORDING),
+            )
+
+        return self._start_capture(stop, State.LISTENING, capture)
+
+    def _start_capture(
+        self, stop: Event | None, initial: State, capture: Callable[[_Attempt], AudioClip],
+    ) -> bool:
         with self._lock:
             if self._state is not State.IDLE:
                 return False
             attempt = _Attempt(uuid4(), stop if stop is not None else Event())
             self._attempt = attempt
-            self._state = State.RECORDING
+            self._state = initial
             self._message = ""
-        self._run(attempt, lambda: self._record_and_preview(attempt, seconds))
+        self._run(attempt, lambda: self._record_and_preview(attempt, initial, capture))
         return True
 
     def decide(self, confirmation: Confirmation, decision: Decision) -> bool:
@@ -205,13 +225,15 @@ class CommunicationWorkflow:
             return "Reconstruction failed. Check your OpenAI access, settings, and connection."
         return f"The {self._state.value.replace('_', ' ')} step failed. Start a new recording to try again."
 
-    def _record_and_preview(self, attempt: _Attempt, seconds: float) -> None:
+    def _record_and_preview(
+        self, attempt: _Attempt, initial: State, capture: Callable[[_Attempt], AudioClip],
+    ) -> None:
         with self._lock:
-            self._check_locked(attempt, State.RECORDING)
+            self._check_locked(attempt, initial)
         routes = self._audio.output_routes()
         if attempt.stop.is_set():
             raise _AttemptCancelled
-        recording = self._audio.record_until(attempt.stop, seconds)
+        recording = capture(attempt)
         self._advance(attempt, State.RECORDING, State.TRANSCRIBING)
         try:
             transcript = self._transcriber.transcribe(recording)

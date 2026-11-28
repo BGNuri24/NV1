@@ -202,6 +202,14 @@ Also check the following:
 - On 2026-11-27, all 87 automated tests passed on Windows with Python 3.11.18, including 14 Stage 5 tests. Synthetic traces covered nods, shakes, conversation-sized movements, off-axis motion, face loss, cooldown and timeout. The workflow test rejected the first private preview by shake and delivered only the second preview after a nod. Frozen frames, disconnection, stale tokens and keyboard fallback were also exercised. `pip check` passed with the vision dependencies installed.
 - The Windows DirectShow probe found no available camera at indices 0–4. Physical gesture accuracy, false confirmations during conversation, and the live AirPods/webcam loop remain unverified. The [calibration and physical test procedure](README.md#calibrate-and-test-webcam-gestures-stage-5) includes rejection, expiry and camera loss.
 
+## Stage 6 — automatic speech detection
+
+- Added explicit automatic-session activation and a stop control. Local Silero ONNX detection and an adaptive RMS fallback support configurable onset, ending silence, pre-roll, microphone gain and maximum utterance duration. Manual capture remains available from the microphone-off prompt.
+- Automatic listening opens the selected WASAPI microphone for one utterance at a time. It closes before transcription and stays closed through playback and confirmation. After a completed turn it resets detector state and waits through a configurable guard interval before listening again. Escape discards the attempt and stops the session. Errors stop the session so the operator can address the cause.
+- On 2026-11-28, all 97 tests passed on Windows with Python 3.11.18, including 10 Stage 6 tests. Coverage includes silence, brief noise, weak input with gain, long pauses, pre-roll, duration limits, stream cancellation and overflow, and multiple gesture-controlled turns without opening the microphone during playback. `pip check` passed.
+- The versioned Silero model scored 100 silent frames at each of 16 kHz and 48 kHz without triggering. The local offline check produced an utterance for the upstream speech fixture, the fixture attenuated by 20 dB, and overlapping speech at 48 kHz. Stationary noise produced no utterance. Speech detected in the overlap still requires the same candidate-scoped confirmation.
+- Windows exposed an AirPods WASAPI output and a USB microphone. The AirPods microphone appeared only in WDM-KS, so the physical AirPods-to-gesture loop, detection quality with impaired speech, and acoustic feedback suppression remain unverified. Follow the [Stage 6 physical checks](README.md#use-automatic-listening-stage-6).
+
 ## Pending stages
 
-Stages 6–8 and physical verification of the integrated prototype remain pending.
+Stages 7–8 and physical verification of the integrated prototype remain pending.
