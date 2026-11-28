@@ -1,6 +1,8 @@
 """Translate fresh, candidate-scoped webcam observations into terminal decision events."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
+from threading import Event
 from time import monotonic, sleep
 
 from core.workflow import Confirmation, Decision
@@ -15,12 +17,15 @@ class GestureDecision:
     observed_at: float
 
 
-def calibrate(camera: LocalCamera) -> GestureTracker:
-    print("Calibration: face the camera alone, look straight ahead and hold still for one second.", flush=True)
+def calibrate(camera: LocalCamera, *, stop: Event | None = None,
+              notice: Callable[[str], None] = print) -> GestureTracker:
+    notice("Face the camera alone and hold your head still for one second.")
     calibration = Calibration()
     after = monotonic()
     deadline = after + 15
     while monotonic() < deadline:
+        if stop is not None and stop.is_set():
+            raise CameraError("Camera calibration cancelled.")
         observation = camera.read(after)
         if observation is None:
             sleep(0.02)
@@ -28,15 +33,16 @@ def calibrate(camera: LocalCamera) -> GestureTracker:
         after = observation.at
         neutral = calibration.update(after, observation.pose)
         if neutral is not None:
-            print("Neutral head position calibrated.")
+            notice("Neutral head position calibrated.")
             return GestureTracker(neutral, camera.settings.sensitivity)
     raise CameraError("Calibration timed out. Check camera position, lighting and visibility.")
 
 
 class GestureControls:
-    def __init__(self, camera: LocalCamera, tracker: GestureTracker):
+    def __init__(self, camera: LocalCamera, tracker: GestureTracker, *, notice: Callable[[str], None] = print):
         self.camera = camera
         self.tracker = tracker
+        self.notice = notice
         self.failed = False
         self.confirmation: Confirmation | None = None
 
@@ -62,7 +68,7 @@ class GestureControls:
             self.failed = True
             self.camera.stop.set()
             self.tracker.reset()
-            print(f"\n{exc} Keyboard decisions are available.")
+            self.notice(f"{exc} Manual decisions are available.")
             return None
         now = monotonic()
         if sample is None:
@@ -84,5 +90,5 @@ class GestureControls:
                 return None
         # Once continuous tracking is lost, only the keyboard can decide this preview.
         self.disarm()
-        print("\nTracking lost for this preview. Use the displayed keyboard code or Escape.")
+        self.notice("Tracking lost for this preview. Use the manual confirmation controls or Escape.")
         return None

@@ -218,6 +218,13 @@ Also check the following:
 - On 2026-11-28, all 105 tests passed on Windows, including eight Stage 7 tests. The mocked demonstration checked that an authorized example changes the reconstruction context, differing quantities and English negation remain protected, and rejected or incomplete turns leave the profile untouched. The profile lifecycle and interrupted atomic replacement were also exercised. `pip check` passed.
 - Git ignored the profile and its temporary files. Live OpenAI reconstruction quality and the hands-free hardware demonstration remain unverified. The [Stage 7 procedure](README.md#use-and-manage-personalization-stage-7) includes a repeatable offline check.
 
-## Pending stages
+## Stage 8 — desktop dashboard
 
-Stage 8 and physical verification of the integrated prototype remain pending.
+- Added a CustomTkinter dashboard for communication, device setup, accessibility and memory. The live view shows WASAPI endpoint availability, measured microphone peaks, workflow state, raw transcript, interpretations, confirmation status and measured processing time.
+- The dashboard communicates with a spawned process so WASAPI capture runs on that process's main thread. Desktop decisions use the existing candidate-scoped confirmation gate. Device tests and calibration run in the worker. The demo is labeled as simulated and uses no live inputs, speakers or cloud services.
+- All 112 tests passed on Windows against Python 3.11.18, including seven dashboard tests. `pip check` passed. The Windows demo check exercised all four pages, rejection, stale confirmation and confirmation of the replacement. The live window received four WASAPI endpoints from its worker.
+- Windows exposed AirPods output with no selectable AirPods input during the desktop check. Physical microphone-to-speaker verification with AirPods and gestures remains pending. See the [dashboard launch and setup instructions](README.md#launch-the-desktop-dashboard-stage-8).
+
+## Pending verification
+
+Physical verification of the integrated prototype remains pending.

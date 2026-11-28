@@ -54,6 +54,17 @@ class Confirmation:
 
 
 @dataclass(frozen=True, slots=True)
+class WorkflowView:
+    state: State = State.IDLE
+    message: str = ""
+    transcript: str = ""
+    candidate: str = ""
+    alternatives: tuple[str, ...] = ()
+    confirmation: Confirmation | None = None
+    processing_seconds: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class _Preview:
     confirmation: Confirmation
     routes: PlaybackRoutes
@@ -80,7 +91,7 @@ class CommunicationWorkflow:
     def __init__(
         self, audio: AudioSession, transcriber: Transcriber, reconstructor: Reconstructor, synthesizer: Synthesizer,
         *, confirmation_seconds: float = 30, clock: Callable[[], float] = monotonic,
-        personalization: Personalization | None = None,
+        personalization: Personalization | None = None, expose_details: bool = False,
     ) -> None:
         if not isfinite(confirmation_seconds) or not 1 <= confirmation_seconds <= 300:
             raise ValueError("Confirmation time must be between 1 and 300 seconds.")
@@ -91,6 +102,12 @@ class CommunicationWorkflow:
         self._confirmation_seconds = confirmation_seconds
         self._clock = clock
         self._personalization = personalization
+        self._expose_details = expose_details
+        self._transcript = ""
+        self._candidate = ""
+        self._alternatives: tuple[str, ...] = ()
+        self._processing_started: float | None = None
+        self._processing_seconds: float | None = None
         self._lock = Lock()
         self._state = State.IDLE
         self._message = ""
@@ -112,6 +129,14 @@ class CommunicationWorkflow:
         with self._lock:
             preview = self._valid_preview_locked()
             return preview.confirmation if preview is not None else None
+
+    def view(self) -> WorkflowView:
+        with self._lock:
+            preview = self._valid_preview_locked()
+            return WorkflowView(
+                self._state, self._message, self._transcript, self._candidate, self._alternatives,
+                preview.confirmation if preview is not None else None, self._processing_seconds,
+            )
 
     def start(self, seconds: float, stop: Event | None = None) -> bool:
         """Start one bounded recording from idle. Keep the calling thread on the audio stack."""
@@ -140,6 +165,11 @@ class CommunicationWorkflow:
             self._attempt = attempt
             self._state = initial
             self._message = ""
+            self._transcript = ""
+            self._candidate = ""
+            self._alternatives = ()
+            self._processing_seconds = None
+            self._processing_started = None
         self._run(attempt, lambda: self._record_and_preview(attempt, initial, capture))
         return True
 
@@ -158,6 +188,7 @@ class CommunicationWorkflow:
                 self._state = State.PUBLIC_PLAYBACK
             elif attempt.remaining:
                 self._state = State.GENERATING_AUDIO
+                self._candidate = ""
             else:
                 self._finish_locked(State.CLARIFICATION_REQUIRED, attempt.question or "Please say that another way.")
                 return True
@@ -242,11 +273,17 @@ class CommunicationWorkflow:
             raise _AttemptCancelled
         recording = capture(attempt)
         self._advance(attempt, State.RECORDING, State.TRANSCRIBING)
+        if self._expose_details:
+            self._processing_started = self._clock()
         try:
             transcript = self._transcriber.transcribe(recording)
         finally:
             del recording
 
+        if self._expose_details and not transcript.simulated:
+            with self._lock:
+                self._check_locked(attempt, State.TRANSCRIBING)
+                self._transcript = transcript.text
         if transcript.simulated or transcript.status != "transcribed" or not transcript.has_text:
             with self._lock:
                 self._check_locked(attempt, State.TRANSCRIBING)
@@ -279,9 +316,16 @@ class CommunicationWorkflow:
         with self._lock:
             self._check_locked(attempt, State.GENERATING_AUDIO)
             suggestion = attempt.remaining.popleft()
+            if self._expose_details:
+                self._candidate = suggestion.proposed_sentence
+                self._alternatives = tuple(item.proposed_sentence for item in attempt.remaining)
         synthesized = self._synthesizer.synthesize(suggestion.proposed_sentence, attempt.stop)
         clip = AudioClip(synthesized.samples.copy(), synthesized.sample_rate)
         clip.samples.setflags(write=False)
+        with self._lock:
+            self._check_locked(attempt, State.GENERATING_AUDIO)
+            if self._processing_started is not None and self._processing_seconds is None:
+                self._processing_seconds = self._clock() - self._processing_started
         self._advance(attempt, State.GENERATING_AUDIO, State.PRIVATE_PLAYBACK)
         self._audio.play_preview(routes, clip, attempt.stop)
         with self._lock:
