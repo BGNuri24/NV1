@@ -289,6 +289,8 @@ class SynthesisSettings:
 
 WHISPER_MODEL = ENV_FILE.parent / ".tools" / "whisper-small.en"
 LLM_MODEL = ENV_FILE.parent / ".tools" / "qwen2.5-1.5b-instruct-q4_k_m.gguf"
+KOKORO_MODEL = ENV_FILE.parent / ".tools" / "kokoro-v1.0.int8.onnx"
+KOKORO_VOICES = ENV_FILE.parent / ".tools" / "voices-v1.0.bin"
 
 
 @dataclass(frozen=True, slots=True)
@@ -300,6 +302,7 @@ class OfflineSettings:
     voice: str | None = None
     language: str = "en"
     threads: int = field(default_factory=lambda: max(1, min(8, (os.cpu_count() or 4) // 2)))
+    voice_speed: float = 1.0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "voice", (self.voice or "").strip() or None)
@@ -307,6 +310,8 @@ class OfflineSettings:
             raise ValueError("The offline Whisper model is English only. Set the language to en or auto.")
         if not 1 <= self.threads <= 64:
             raise ValueError("Offline model threads must be between 1 and 64.")
+        if not 0.25 <= self.voice_speed <= 1.5:
+            raise ValueError("Voice speed must be between 0.25 and 1.5.")
 
     @classmethod
     def load(cls, *, env_file: Path = ENV_FILE) -> "OfflineSettings":

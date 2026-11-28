@@ -12,7 +12,7 @@ from queue import Empty, Queue
 from tempfile import TemporaryDirectory
 from threading import Event, Thread, Timer
 from time import monotonic, sleep
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import numpy as np
@@ -26,9 +26,11 @@ from ai.transcription import Transcript, TranscriptionConfigError
 from audio.errors import AudioCancelled, AudioStreamError
 from audio.wav import AudioClip
 from config import AudioSettings, ListeningSettings, MotionSettings, OfflineSettings
-from core.workflow import Decision, State, WorkflowView
+from core.workflow import Decision, State, StemMode, WorkflowView
 from interface.dashboard_runtime import BUTTONS_LABEL, MOTION_LABEL, SessionOptions, _providers, _session
 from interface.gesture_controls import GestureControls
+from interface.stem_controls import StemPress
+from personalization.profile import Profile, ProfileStore, SpeechExample
 from vision.airpods_motion import AirPodsMotion, MotionError, parse_packet
 from vision.gestures import GestureTracker, Pose
 
@@ -167,6 +169,31 @@ class LocalSynthesisTests(unittest.TestCase):
         with self.assertRaisesRegex(SynthesisError, "no audio"):
             synthesizer.synthesize("Water.", Event())
 
+    def test_kokoro_uses_the_selected_voice_speed_and_accent(self):
+        from ai.local_synthesis import offline_synthesizer
+
+        with patch("ai.local_synthesis._kokoro_engine") as get_engine:
+            get_engine.return_value.create.return_value = np.full(400, 0.1, dtype=np.float32), 24_000
+            clip = offline_synthesizer("kokoro:bm_george", 0.85).synthesize("Water, please.", Event())
+        get_engine.return_value.create.assert_called_once_with("Water, please.", voice="bm_george", speed=0.85, lang="en-gb")
+        self.assertEqual(clip.samples.shape, (400, 1))
+
+    def test_offline_voice_sample_only_plays_through_private_route(self):
+        from interface.dashboard_runtime import worker
+
+        requests, decisions, events, stop = Queue(), Queue(), Queue(), Event()
+        settings = AudioSettings("mic", "airpods", "speakers")
+        requests.put(("voice_preview", (settings, "kokoro:af_heart", 1.0)))
+        requests.put(("quit", None))
+        with patch("ai.local_synthesis.offline_synthesizer") as synthesizer, \
+                patch("interface.dashboard_runtime.AudioSession") as audio:
+            worker(requests, decisions, events, stop)
+        synthesizer.assert_called_once_with("kokoro:af_heart", 1.0)
+        session = audio.return_value
+        session.play_preview.assert_called_once_with(session.output_routes.return_value,
+                                                     synthesizer.return_value.synthesize.return_value, stop)
+        session._play_confirmed.assert_not_called()
+
 
 def _packet(pitch=0.0, yaw=0.0, roll=0.0):
     return struct.pack("<6d", 0, 0, 0, yaw, pitch, roll)
@@ -274,7 +301,9 @@ class FakeAudio:
         self.test.assertFalse(self.mic_open, "the microphone must be closed during private playback")
         if self.fail_preview:
             raise AudioStreamError("Playback incomplete on Headphones (AirPods Pro) (device disconnected).")
-        self.events.append(("private", round(float(clip.samples[0, 0]), 2)))
+        # Stem previews add a fixed-size cue ahead of the candidate in this fixture.
+        offset = 2400 if len(clip.samples) > 2400 else 0
+        self.events.append(("private", round(float(clip.samples[offset, 0]), 2)))
 
     def _play_confirmed(self, routes, clip, stop):
         self.test.assertFalse(self.mic_open)
@@ -315,7 +344,9 @@ OPTIONS = ("Call Mary at 5.", "Please call Mary at 5.", "Can you call Mary at 5?
 
 
 class OfflineSessionTests(unittest.TestCase):
-    def run_session(self, script, *, listens=2, fail_preview=False, confirmation_seconds=1, motion=None):
+    def run_session(
+        self, script, *, listens=2, fail_preview=False, confirmation_seconds=1, motion=None, profile=None, stem=None
+    ):
         """Run the real ``_session`` loop. ``script`` lists the decisions sent for successive previews."""
         audio = FakeAudio(self, listens=listens, fail_preview=fail_preview)
         synth = FakeSynth(OPTIONS)
@@ -325,7 +356,7 @@ class OfflineSessionTests(unittest.TestCase):
             listening=ListeningSettings(resume_delay_seconds=0.25), gestures=None,
             confirmation_seconds=confirmation_seconds, manual_seconds=5, detector="Energy", language=None,
             voice=None, voice_speed=None, consent=(False, False, False), personalize=False,
-            offline=True, motion=motion,
+            offline=True, motion=motion, stem=stem,
         )
         decisions, events, stop = Queue(), Queue(), Event()
         pending = list(script)
@@ -357,6 +388,8 @@ class OfflineSessionTests(unittest.TestCase):
         try:
             with patch("interface.dashboard_runtime.AudioSession", lambda *args, **kwargs: audio), \
                     patch("interface.dashboard_runtime._local", lambda settings: providers), \
+                    patch("interface.dashboard_runtime.ProfileStore",
+                          return_value=profile or Mock(spec=ProfileStore, **{"read.return_value": None})), \
                     patch("interface.dashboard_runtime.EnergyVad"):
                 _session(options, False, decisions, events, stop, None)
         finally:
@@ -403,6 +436,85 @@ class OfflineSessionTests(unittest.TestCase):
             ("listen",), ("private", markers[OPTIONS[0]]), ("private", markers[OPTIONS[1]]),
             ("public", markers[OPTIONS[1]]), ("listen",), ("private", markers[OPTIONS[0]]),
         ])
+
+    def test_direct_choice_skips_to_third_option_privately_then_confirms_it(self):
+        played, markers = self.run_session([2, Decision.CONFIRM])
+        self.assertEqual(played[:5], [
+            ("listen",), ("private", markers[OPTIONS[0]]), ("private", markers[OPTIONS[2]]),
+            ("public", markers[OPTIONS[2]]), ("listen",),
+        ])
+
+    def test_stem_requires_a_repeat_and_publishes_only_the_chosen_sentence(self):
+        played, markers = self.run_session(
+            [StemPress(0, 0), StemPress(1, 0), StemPress(1, 0)], listens=1, stem=StemMode.PATTERNS,
+        )
+        self.assertEqual(played, [
+            ("listen",), ("private", markers[OPTIONS[0]]), ("private", markers[OPTIONS[0]]),
+            ("private", markers[OPTIONS[1]]), ("public", markers[OPTIONS[1]]),
+        ])
+        views = [value for name, value in self.events if name == "view" and value.confirmation]
+        self.assertEqual({view.stem_confirmation_option for view in views}, {None, 0, 1})
+        self.assertIn("Option 2.", markers)
+        self.assertIn("Press twice again to speak.", markers)
+
+    def test_stem_events_do_not_control_a_buttons_only_session(self):
+        played, _ = self.run_session([StemPress(0, 0)], listens=1)
+        self.assertEqual([event[0] for event in played], ["listen", "private"])
+
+    def test_sequential_review_rejects_two_options_then_confirms_the_third(self):
+        played, markers = self.run_session(
+            [StemPress(0, 0), StemPress(0, 0), StemPress(1, 0)], listens=1, stem=StemMode.REVIEW,
+        )
+        self.assertEqual(played, [
+            ("listen",), ("private", markers[OPTIONS[0]]), ("private", markers[OPTIONS[1]]),
+            ("private", markers[OPTIONS[2]]), ("public", markers[OPTIONS[2]]),
+        ])
+        self.assertEqual(set(markers), {*OPTIONS, "Option 1.", "Option 2.", "Option 3."})
+
+    def test_sequential_review_has_no_automatic_advance_or_direct_jump(self):
+        played, markers = self.run_session([2], listens=1, stem=StemMode.REVIEW)
+        self.assertEqual(played, [("listen",), ("private", markers[OPTIONS[0]])])
+
+    def test_sequential_review_rejecting_all_options_keeps_public_output_locked(self):
+        played, markers = self.run_session([StemPress(0, 0)] * 3, listens=1, stem=StemMode.REVIEW)
+        self.assertEqual(played, [
+            ("listen",), ("private", markers[OPTIONS[0]]), ("private", markers[OPTIONS[1]]),
+            ("private", markers[OPTIONS[2]]), ("private", markers["Please say that another way."]),
+        ])
+
+    def test_single_press_scan_selects_and_confirms_the_second_option(self):
+        with patch("interface.dashboard_runtime.STEM_SCAN_SECONDS", 0.3):
+            played, markers = self.run_session(
+                [None, StemPress(0, 0), StemPress(0, 0)], listens=1, stem=StemMode.SCAN,
+            )
+        self.assertEqual(played, [
+            ("listen",), ("private", markers[OPTIONS[0]]), ("private", markers[OPTIONS[1]]),
+            ("private", markers[OPTIONS[1]]), ("public", markers[OPTIONS[1]]),
+        ])
+        self.assertIn("Press once to choose this option.", markers)
+        self.assertIn("Press once again to speak.", markers)
+
+    def test_scan_ignores_other_patterns_and_stale_confirmation(self):
+        with patch("interface.dashboard_runtime.STEM_SCAN_SECONDS", 0.3):
+            played, markers = self.run_session([StemPress(1, 0), "stale"], listens=1, stem=StemMode.SCAN)
+        self.assertEqual(played, [("listen",), *(("private", markers[option]) for option in OPTIONS)])
+
+    def test_scan_does_not_speak_or_advance_after_unconfirmed_selection(self):
+        with patch("interface.dashboard_runtime.STEM_SCAN_SECONDS", 0.3):
+            played, markers = self.run_session([StemPress(0, 0)], listens=1, stem=StemMode.SCAN)
+        self.assertEqual(played, [("listen",), ("private", markers[OPTIONS[0]]), ("private", markers[OPTIONS[0]])])
+
+    def test_enabled_offline_profile_learns_only_delivered_choice_without_cloud_sharing(self):
+        with TemporaryDirectory() as directory:
+            store = ProfileStore(Path(directory) / "profile.json")
+            store.initialize()
+            store.authorize(True, learn=True)
+            for _ in range(2):
+                self.run_session([Decision.REJECT, Decision.CONFIRM], listens=1, profile=store)
+            profile = store.read()
+        self.assertFalse(profile.share_context)
+        self.assertEqual([(entry.sentence, entry.confirmations) for entry in profile.confirmed_examples],
+                         [(OPTIONS[1], 2)])
 
     def test_stale_confirmation_for_a_rejected_option_plays_nothing(self):
         played, markers = self.run_session([Decision.REJECT, "stale", None], listens=1)
@@ -475,6 +587,8 @@ class OfflineDashboardTests(unittest.TestCase):
         requests = context.return_value.Queue.return_value
         self.assertEqual(app.title(), "NV1 · offline test")
         self.assertEqual(app.mode.get(), BUTTONS_LABEL)
+        app._load_offline_voices(({"Heart · US English · Kokoro": "kokoro:af_heart"}, "kokoro:af_heart", 0.9))
+        self.assertEqual(app.access["voice"].get(), "Heart · US English · Kokoro")
         devices = [Device(1, "Headset (AirPods Pro)", WASAPI, 1, 0, 16000),
                    Device(2, "Headphones (AirPods Pro)", WASAPI, 0, 2, 48000),
                    Device(3, "Speakers (Realtek(R) Audio)", WASAPI, 0, 2, 48000)]
@@ -486,6 +600,7 @@ class OfflineDashboardTests(unittest.TestCase):
         command, options = requests.put.call_args.args[0]
         self.assertEqual(command, "start")
         self.assertTrue(options.offline)
+        self.assertEqual((options.voice, options.voice_speed), ("kokoro:af_heart", 0.9))
         self.assertIsNotNone(options.motion)
         self.assertIsNone(options.gestures)
         app._apply_view(WorkflowView(message="Delivered."))
@@ -494,7 +609,8 @@ class OfflineDashboardTests(unittest.TestCase):
         self.assertEqual(app.public_value, "Locked")
         self.assertEqual(app.notice.get(), "")
         app._apply_view(WorkflowView(state=State.PRIVATE_PLAYBACK, transcript="call Mary at 5",
-                                     candidate=OPTIONS[1], alternatives=OPTIONS[2:], ranked_options=OPTIONS))
+                                     candidate=OPTIONS[1], alternatives=OPTIONS[2:], ranked_options=OPTIONS,
+                                     active_option=1, available_options=(1, 2)))
         self.assertEqual(app.transcript.get("1.0", "end-1c"), "call Mary at 5")
         self.assertEqual(tuple(option.get("1.0", "end-1c") for _, _, option in app.option_rows), OPTIONS)
         self.assertEqual(app.option_rows[1][1].cget("text"), "Second best · Current preview")
@@ -502,6 +618,16 @@ class OfflineDashboardTests(unittest.TestCase):
         app.busy = ""
         app._maybe_auto_start()  # only once per launch; a stopped or failed session stays stopped
         requests.put.assert_not_called()
+        existing = Profile(enabled=True, learn_confirmed=True, confirmed_examples=(
+            SpeechExample(transcript="call Mary at 5", sentence=OPTIONS[1], language="en", confirmations=4),
+        ))
+        app._load_profile(existing)
+        self.assertIn("Confirmations: 4", app.memory_summary.cget("text"))
+        app._save_profile()
+        command, (saved, expected) = requests.put.call_args.args[0]
+        self.assertEqual(command, "profile_save")
+        self.assertEqual(expected, existing)
+        self.assertEqual(saved.confirmed_examples, existing.confirmed_examples)
 
 
 if __name__ == "__main__":

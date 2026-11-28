@@ -1,6 +1,6 @@
 ﻿-r requirements-dashboard.txt
 -r requirements-vad.txt
-# Offline test mode: local transcription, reconstruction and Windows speech. Models install with setup.ps1 -Offline.
+# Offline transcription, reconstruction, and speech models install with setup.ps1 -Offline.
 --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
 faster-whisper==1.2.1
 ctranslate2==4.9.0
@@ -9,3 +9,7 @@ tokenizers==0.23.3
 huggingface-hub==2.4.0
 llama-cpp-python==0.3.36
 comtypes==1.5.0
+kokoro-onnx==0.6.1
+winrt-Windows.Foundation==3.2.1; sys_platform == "win32"
+winrt-Windows.Media==3.2.1; sys_platform == "win32"
+winrt-Windows.Media.Interop==3.2.1; sys_platform == "win32"

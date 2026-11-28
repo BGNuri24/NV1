@@ -344,3 +344,54 @@ Real localhost UDP packets drove nod → confirm and shake → reject, ignored m
 - Offline capture starts before the transcription and reconstruction models load. The model adapters load once when first used. AirPods motion calibration runs alongside listening and a silent bridge leaves the buttons available.
 - On this PC, the previous cold model preparation took 6.02 s and the silent bridge check took another 5.10 s. The updated worker reached the capture call in 0.38 s with a silent bridge and a local Silero setup. The capture call was replaced with a timing probe.
 - Set the Realtek speaker endpoint from 25% to 100% at the user's request. Windows reported the endpoint unmuted.
+
+### Desktop interface refresh
+
+- The dashboard uses a charcoal and mint palette, a compact session strip, and a microphone peak meter marked in dBFS. Raw speech-to-text and ranked options share the main column. The confirmation panel shows the speaker state beside its actions, with processing timings in a separate card.
+- The active preview is identified by text and color. Existing confirmation, keyboard shortcuts, device controls, and offline session behavior use the same workflow.
+- All 155 automated tests passed. Demo checks verified all four pages and that the transcript, three options, meter, and decision controls fit at 1150 × 820 and 970 × 670.
+
+### Learning from confirmed speech in offline mode
+
+- An enabled profile supplies local context in offline sessions. The learning switch records the transcript and exact confirmed wording only after speaker playback completes. Repeated confirmations increase the saved count. Older profiles load with one confirmation per existing example.
+- A repeated exact transcript with one consistently confirmed interpretation can rank that wording first. Related examples help guide reconstruction. Across distinct confirmed phrases, local style cues can capture preferences for concise wording, contractions, and politeness.
+- Memory shows pattern and confirmation totals and preserves the counts of unchanged mappings when saving edits. Cloud context sharing stays under its own permission.
+- All 158 automated tests passed. The installed local Qwen model ranked the remembered phrase first among three choices in a synthetic test with network access blocked and a temporary profile. Real speech personalization still needs a live user check.
+
+### Direct option selection
+
+- Each available ranked option has a Preview button and a matching number key. Choosing the current option replays its existing clip. Reject skips the current option for the rest of the turn and previews the highest-ranked option still available.
+- Selecting or replaying an option invalidates the old approval. A fresh confirmation is issued only after the new private playback completes. The public route still receives the exact confirmed clip.
+- All 161 automated tests passed, including direct selection of the third option, replay with a fixed clock, stale confirmation, and the desktop demo controls. All three buttons fit at the minimum window size.
+
+### AirPods stem presses in offline mode
+
+- **AirPods stem presses** is an optional decision mode. One, two, or three presses privately preview the corresponding ranked option. NV1 reads the option number, exact sentence, and repeat instruction through the AirPods. Repeating the same pattern after playback confirms only that sentence. A different pattern switches the private preview and requires its own confirmation.
+- **Test AirPods buttons** in Devices reports which Windows media commands reached NV1. The diagnostic opens no recording or playback stream. NV1 enables its Windows media session during the diagnostic and while a private preview is awaiting a decision. The on-screen controls remain available.
+- On 2026-11-28, all 165 automated tests and the offline launch check passed on Windows. The dashboard diagnostic recognized native Play, Next, and Previous commands from Windows and closed its media session after the third pattern. Automated workflow tests verify that the first press stays private, switching invalidates the previous choice, and only the confirmed sentence reaches the configured speakers.
+- Physical confirmation is pending. Pair the AirPods Pro 3 and run **Devices → Test AirPods buttons**, then complete a spoken turn using the stem. This checks whether Windows delivers all three press patterns from the earbuds and whether the private and public playback are audible on their respective devices.
+- Added `launch.ps1 -Offline -AirPodsStem` to open Devices with stem controls selected and the microphone idle. The device test shows the received patterns by the controls. The updated window opened on the user's Windows desktop, Windows listed the AirPods WASAPI endpoints, and a native media probe selected NV1 while it was armed. A dashboard test delivered all three commands through Windows. All 166 automated tests passed. The physical press result is pending.
+
+### AirPods single-press scan
+
+- The user reported that the AirPods button diagnostic recognized one press but missed two and three presses. Windows delivered all three when sent directly to the app in a software test. The cause of the physical multi-press failure remains unverified.
+- **AirPods single-press scan** reads the available options privately in order. NV1 allows up to six seconds per option. One press selects the current preview and opens a separate confirmation after the sentence is read back. One more press confirms the selected sentence. Skipped options and expired confirmations produce no public playback.
+- The dedicated AirPods launch now preselects scanning. A diagnostic that receives a single press and misses another pattern selects scanning automatically. A native Windows Play command exercised this fallback. All 169 automated tests passed, including timed advancement, exact second-option playback, stale confirmation rejection, and timeout after selection. Physical verification of a complete single-press turn is pending.
+
+### AirPods counted presses experiment
+
+- This version used one, two, or three separate Play/Pause commands to select a numbered option privately. The test established that NV1 can group separate Windows media commands and clear them when a preview changes.
+- All 173 automated tests passed. Native Windows Play commands sent in groups of one, two, and three completed the dashboard diagnostic. The updated dashboard opened on the user's desktop. Physical verification that spaced AirPods squeezes produce the required individual commands is pending.
+
+### AirPods sequential review
+
+- The AirPods test launcher opens with **AirPods sequential review** selected. NV1 plays option 1 privately and waits. One squeeze rejects the current option and plays the next available option. Two squeezes about one second apart confirm the exact preview. The on-screen confirmation and rejection actions work at each step.
+- Input remains scoped to the finished private preview. Closely spaced duplicate commands and groups over two presses are ignored. Timeout or rejection of every option leaves public playback locked and returns to listening.
+- All 175 automated tests passed, including ordered rejection through the third option, timeout without advancement, and rejection of every option. The Windows dashboard diagnostic recognized both groups from simulated Windows Play commands. The updated dashboard opened on the user's desktop. Physical verification with the AirPods is pending.
+
+### Quiet previews and offline voice selection
+
+- **AirPods sequential review** speaks the option number and sentence privately. The squeeze instructions appear on screen. NV1 reuses option-number clips within the same session.
+- **Accessibility → Speech voice** offers 28 local English Kokoro voices and the Windows voices available on the PC. **Preview voice in AirPods** follows the existing private route. The chosen voice and speed apply at the next session start, and **Memory → Save profile** can retain them. The initial default uses the configured offline voice or Windows default.
+- Installed the pinned Kokoro engine and checksum-verified assets. All 28 neural voices rendered audio in memory. Two Windows voices were discovered. A short Kokoro sentence took roughly seven to eight seconds on this CPU at six ONNX threads, so Windows voices remain available for faster feedback.
+- The offline launch check and all 177 automated tests passed. Tests cover the private sample route, the selected voice reaching the session, and sequential previews omitting spoken squeeze instructions. NV1 opened on Windows. Listening to the sample on the physical AirPods is still pending.

@@ -35,7 +35,7 @@ If the AirPods input fails the check, a tested Windows microphone with the AirPo
 
 ## Offline hands-free test mode
 
-Your real microphone, with every model running on this PC. The mode needs no API key and no internet after setup. Transcription uses Whisper `small.en` (English only) through faster-whisper. Interpretation uses Qwen2.5 1.5B Instruct through llama.cpp. The private preview voice is a built-in Windows SAPI voice. Setup downloads about 1.6 GB once and checks every file by SHA-256.
+Your real microphone, with every model running on this PC. The mode needs no API key and no internet after setup. Transcription uses Whisper `small.en` (English only) through faster-whisper. Interpretation uses Qwen2.5 1.5B Instruct through llama.cpp. Speech uses [Kokoro](https://github.com/thewh1teagle/kokoro-onnx) or an installed Windows voice. Setup downloads about 1.75 GB once and checks every model file by SHA-256.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -Offline
@@ -45,17 +45,39 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\launch.ps1 -Offlin
 
 Put the three exact WASAPI names in `.env` (`SECOND_VOICE_INPUT_DEVICE`, `SECOND_VOICE_PRIVATE_DEVICE`, `SECOND_VOICE_PUBLIC_DEVICE`). **Listening then starts by itself when the window opens.** Otherwise select them in **Devices**, and listening starts as soon as all three are chosen. The first preview takes longer while the local models load. The Communication page shows the raw transcript above the ranked options and marks the option currently being previewed.
 
+After the private preview, click **Preview** beside an option or press **1**, **2**, or **3** to hear that option in the AirPods. Use **Replay** to hear the current option again. After playback ends, select **Confirm and speak** to send that exact preview to the speakers. **Reject preview** skips the current option for this turn and plays the highest-ranked remaining option privately.
+
+### Choose with AirPods stem presses
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\launch.ps1 -Offline -AirPodsStem
+```
+
+This opens **NV1 · AirPods stem test** on the Devices page with **AirPods sequential review** selected. The microphone stays off until you start listening.
+
+1. Pair the AirPods and select them as **Private output**. Open **Test AirPods buttons**. Squeeze once and wait for the result, then try two separate squeezes about one second apart.
+2. Open **Communication**, start listening, and speak. NV1 reads each option number and sentence privately. Once the sentence finishes, squeeze once to reject it and hear the next option. To speak the current option, squeeze twice about one second apart after the sentence. The squeeze instructions stay on screen. **Reject preview** and **Confirm and speak** provide the same actions on screen.
+3. If the final option is rejected, NV1 asks you privately to rephrase. If you give no decision, the preview times out. In either case, NV1 resumes listening with the speakers locked.
+
+**AirPods single-press scan** reads each available option privately and waits up to six seconds before moving on. Press once to choose the current option and once more after the confirmation prompt. **AirPods stem presses** uses the earbuds' built-in rapid press patterns. In that mode, repeat the same pattern after the confirmation prompt.
+
+### Choose an offline voice
+
+Stop listening and open **Accessibility → Speech voice**. Choose from 28 English Kokoro voices or voices installed with Windows. **Preview voice in AirPods** plays a short sample through the selected private output. The chosen voice and speed apply the next time you start listening. To keep the selection across restarts, use **Memory → Save profile**.
+
+The AirPods stem maps these presses to Play/Pause, Next, and Previous. NV1 accepts Windows media commands addressed to its own session, including commands from a media keyboard. If a pattern goes to another app, close that app and try the device test again. [Apple's stem controls](https://support.apple.com/guide/airpods/use-controls-and-gestures-with-your-airpods-devb2c431317/web)
+
 Each turn works like this:
 
 1. Speak. Silero detects the start and end of speech, and the microphone closes before any processing.
 2. The app transcribes locally and suggests up to three sentences. Each must keep your names, numbers and negations and use at least half of your words. If nothing qualifies, your AirPods ask you to say it another way and listening resumes.
 3. Option 1 plays in the AirPods only. The decision window opens only after the preview finishes.
-4. A nod (or **Confirm**) plays that exact sentence once on the speakers, then listening resumes. A shake (or **Reject**) plays the next option privately. Rejecting every option brings a private request to rephrase, then listening resumes.
+4. **Confirm** plays that exact sentence once on the speakers, then listening resumes. **Reject** plays the next option privately. Rejecting every option brings a private request to rephrase, then listening resumes. The selected decision mode also accepts AirPods stem presses or head gestures as described above.
 5. A timeout plays nothing and listening resumes. A disconnected device plays nothing and pauses the session, with the error shown.
 
-**Decision source.** The Communication page states what decides. *Offline test · decide with an AirPods nod or shake* appears only while head motion is streaming. Otherwise it says *decide with the Confirm and Reject buttons*. Windows has no user-mode API for AirPods head motion. Gestures need a separate head-motion bridge that sends OpenTrack UDP to `127.0.0.1:4242`. The bridges available on 2026-11-28 use a third-party kernel driver, and none lists AirPods Pro 3 as tested. See [PROGRESS.md](PROGRESS.md#offline-hands-free-test-mode). Look straight ahead for one second when calibration starts. Losing motion during a preview disables gestures for that preview, and the buttons still work.
+**Decision source.** The Communication page shows which controls are active. The head-motion mode shows *Offline test · decide with an AirPods nod or shake* while motion is streaming and falls back to the Confirm and Reject buttons when motion stops. Windows has no user-mode API for AirPods head motion. Gestures need a separate head-motion bridge that sends OpenTrack UDP to `127.0.0.1:4242`. The bridges available on 2026-11-28 use a third-party kernel driver, and none lists AirPods Pro 3 as tested. See [PROGRESS.md](PROGRESS.md#offline-hands-free-test-mode). Look straight ahead for one second when calibration starts.
 
-**Data handling.** Recordings, transcripts, suggestions and motion samples stay in memory in the local processes. Nothing is uploaded and nothing is logged. A configured `OPENAI_API_KEY` is ignored in this mode.
+**Data handling.** Recordings and motion samples stay in memory. If you opt in to learning, NV1 saves the transcript and the exact wording you confirmed after speaker playback completes. Offline mode keeps this text on the PC. See [personalization](#use-and-manage-personalization-stage-7) to review or delete it.
 
 ## Offline demonstration
 
@@ -328,7 +350,9 @@ If Silero is unavailable, add `--vad energy` for a local RMS detector and adjust
 
 ## Use and manage personalization (Stage 7)
 
-NV1 uses retrieval-based personalization. It selects relevant text from an optional local JSON profile when reconstructing a new utterance. The model uses the current transcript as the primary evidence.
+NV1 learns from an optional local JSON profile. Each successful confirmation and speaker delivery adds evidence for how you want a phrase expressed. When the same transcript matches one sentence you've confirmed at least twice, that sentence becomes the first private suggestion in offline mode. Similar phrases can supply context, and several distinct confirmations can help NV1 match preferences such as contractions, politeness, and shorter wording. The current transcript determines meaning, and every suggested sentence still needs confirmation.
+
+To try it in the offline dashboard, select **Stop**, then open **Memory**. Enable **Use my profile** and **Learn from confirmed speech after speaker playback**, then select **Save profile**. Start listening again and confirm the same wording on two turns. Say the phrase again to check its position in the options. Select **Reload** in Memory to review the saved patterns and confirmation counts. You can remove individual mappings and save, or select **Delete profile** to erase the profile.
 
 ```powershell
 $StagePython = '.\.venv311\Scripts\python.exe'
@@ -344,7 +368,7 @@ Run `init` once. The profile starts disabled. Edit the UTF-8 JSON while the comm
 & $StagePython main.py profile enable --learn --share-context
 ```
 
-Each `enable` command sets the permissions for the enabled profile. Use `--learn` to save the transcript and exact candidate locally after confirmed speaker playback completes. Use `--share-context` to include relevant profile text in future OpenAI reconstruction requests. Use either flag independently, or omit both to apply only local preferences. Start the communication app with `--personalize` to use the enabled profile on that run. Explicit communication flags take precedence over profile preferences, followed by existing environment settings and defaults.
+Each `enable` command sets the permissions for the enabled profile. Use `--learn` to save the transcript and exact candidate locally after confirmed speaker playback completes. Use `--share-context` to include relevant profile text in future OpenAI reconstruction requests. These permissions are independent. The offline dashboard can use an enabled profile with cloud sharing off. Start the terminal communication app with `--personalize` to use the enabled profile on that run. Explicit communication flags take precedence over profile preferences, followed by existing environment settings and defaults.
 
 Only relevant vocabulary and confirmed text pairs can be shared, subject to the existing reconstruction cloud consent. Each request includes at most three pairs, six hints, and 1,200 UTF-8 bytes of personalization context. The full profile stays on the PC. The app stores up to 250 text pairs, with a 512 KiB profile limit. It skips automatic learning for pairs containing a field over 1,000 characters. The profile uses plaintext JSON in a Git-ignored directory. Learning stores text pairs. Raw audio and camera frames remain ephemeral.
 

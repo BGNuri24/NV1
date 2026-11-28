@@ -131,6 +131,23 @@ class WorkflowTests(unittest.TestCase):
         self.workflow.acknowledge()
         self.assertIs(self.workflow.state, State.IDLE)
 
+    def test_replay_issues_new_confirmation_even_when_candidate_and_clock_are_unchanged(self):
+        self.workflow.start(1)
+        first = self.workflow.pending_confirmation
+        original_clip = self.audio.play_preview.call_args.args[1]
+        self.assertFalse(self.workflow.select_option(first, 2))
+        self.assertTrue(self.workflow.select_option(first, 0))
+        second = self.workflow.pending_confirmation
+        self.assertEqual(first.candidate_id, second.candidate_id)
+        self.assertEqual(first.expires_at, second.expires_at)
+        self.assertNotEqual(first.preview_id, second.preview_id)
+        self.assertFalse(self.workflow.decide(first, Decision.CONFIRM))
+        self.assertIs(self.audio.play_preview.call_args.args[1], original_clip)
+        self.synthesizer.synthesize.assert_called_once()
+        self.audio._play_confirmed.assert_not_called()
+        self.assertTrue(self.workflow.decide(second, Decision.CONFIRM))
+        self.audio._play_confirmed.assert_called_once()
+
     def test_expired_and_cancelled_confirmation_cannot_be_reused_for_later_attempt(self):
         self.workflow.start(1)
         expired = self.workflow.pending_confirmation

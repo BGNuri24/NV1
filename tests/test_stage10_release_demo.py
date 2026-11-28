@@ -1,6 +1,7 @@
 import importlib.util
 import unittest
 from time import monotonic, sleep
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from core.workflow import Decision, State
@@ -79,3 +80,23 @@ class ReleaseDemoTests(unittest.TestCase):
         self.assertIsNone(app.view.confirmation)
         self.assertFalse(app.demo_callbacks)
         self.assertEqual(app.demo_memory, "")
+
+    def test_number_key_and_preview_button_change_the_active_choice(self):
+        from interface.dashboard import DEMO_ALTERNATE, DEMO_COFFEE
+
+        app = self.app
+        app._start_demo()
+        self.wait_for(State.AWAITING_CONFIRMATION)
+        first = app.view.confirmation
+        app._key_down(SimpleNamespace(keysym="3", state=0))
+        self.assertIs(app.view.state, State.PRIVATE_PLAYBACK)
+        self.assertEqual(app.view.candidate, DEMO_ALTERNATE)
+        self.assertEqual(app.confirm.cget("state"), "disabled")
+        self.wait_for(State.AWAITING_CONFIRMATION)
+        app.option_buttons[1].invoke()
+        self.assertIs(app.view.state, State.PRIVATE_PLAYBACK)
+        self.assertEqual(app.view.candidate, DEMO_COFFEE)
+        self.wait_for(State.AWAITING_CONFIRMATION)
+        app._submit(first, Decision.CONFIRM)
+        self.assertIs(app.view.state, State.AWAITING_CONFIRMATION)
+        self.assertEqual(app.option_buttons[1].cget("text"), "Replay · 2")
