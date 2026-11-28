@@ -9,6 +9,7 @@ from pathlib import Path
 from dotenv import dotenv_values
 
 ENV_FILE = Path(__file__).resolve().with_name(".env")
+OPENAI_API_BASE_URL = "https://api.openai.com/v1"
 FACE_MODEL = ENV_FILE.parent / ".tools" / "face_landmarker.task"
 VAD_MODEL = ENV_FILE.parent / ".tools" / "silero_vad.onnx"
 PROFILE_PATH = ENV_FILE.parent / ".nv1-personal" / "profile.json"

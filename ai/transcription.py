@@ -13,7 +13,7 @@ import numpy as np
 import openai
 
 from audio.wav import AudioClip, encode_wav
-from config import TranscriptionSettings
+from config import OPENAI_API_BASE_URL, TranscriptionSettings
 
 # Below these limits the clip is treated as empty and never uploaded.
 MIN_SPEECH_SECONDS = 0.3
@@ -98,7 +98,8 @@ class OpenAITranscriber:
         self.settings = settings
         # No automatic retries, so timeout_seconds bounds the wait the user experiences.
         self._client = client or openai.OpenAI(
-            api_key=settings.api_key, timeout=settings.timeout_seconds, max_retries=0
+            api_key=settings.api_key, base_url=OPENAI_API_BASE_URL,
+            timeout=settings.timeout_seconds, max_retries=0,
         )
 
     def request_options(self) -> dict:
@@ -134,28 +135,30 @@ class OpenAITranscriber:
             response = self._client.audio.transcriptions.create(
                 file=("utterance.wav", payload, "audio/wav"), **self.request_options()
             )
-        except openai.APITimeoutError as exc:
+        except openai.APITimeoutError:
             raise TranscriptionTimeoutError(
                 f"OpenAI did not respond within {self.settings.timeout_seconds:g} s. "
                 "Check the connection or raise SECOND_VOICE_TRANSCRIPTION_TIMEOUT."
-            ) from exc
-        except openai.APIConnectionError as exc:
-            raise TranscriptionServiceError("Could not reach OpenAI. Check the internet connection.") from exc
-        except openai.AuthenticationError as exc:
-            raise TranscriptionConfigError("OpenAI rejected the API key (HTTP 401). Check OPENAI_API_KEY.") from exc
+            ) from None
+        except openai.APIConnectionError:
+            raise TranscriptionServiceError("Could not reach OpenAI. Check the internet connection.") from None
+        except openai.AuthenticationError:
+            raise TranscriptionConfigError("OpenAI rejected the API key (HTTP 401). Check OPENAI_API_KEY.") from None
         except (openai.PermissionDeniedError, openai.NotFoundError) as exc:
             raise TranscriptionConfigError(
                 f"The API key cannot use model {model!r} (HTTP {exc.status_code}). "
                 "Check SECOND_VOICE_TRANSCRIPTION_MODEL and the project's model access."
-            ) from exc
-        except openai.RateLimitError as exc:
+            ) from None
+        except openai.RateLimitError:
             raise TranscriptionServiceError(
                 "OpenAI rate limit or quota reached (HTTP 429). Wait, or check billing and usage limits."
-            ) from exc
-        except openai.BadRequestError as exc:
-            raise TranscriptionServiceError(f"OpenAI rejected the request (HTTP 400): {exc.message}") from exc
+            ) from None
+        except openai.BadRequestError:
+            raise TranscriptionServiceError("OpenAI rejected the transcription request (HTTP 400). Check the model and settings.") from None
         except openai.APIStatusError as exc:
-            raise TranscriptionServiceError(f"OpenAI returned HTTP {exc.status_code}. Try again shortly.") from exc
+            raise TranscriptionServiceError(f"OpenAI returned HTTP {exc.status_code}. Try again shortly.") from None
+        except openai.APIResponseValidationError:
+            raise TranscriptionServiceError("OpenAI returned invalid transcription data.") from None
         latency = perf_counter() - started
 
         text = (getattr(response, "text", None) or "").strip()

@@ -143,8 +143,8 @@ class ManualRecordingTests(unittest.TestCase):
                 self.session.record_until(Event(), max_seconds=1)
 
         stop = Event()
-        stop.set()
         with patch.object(sd, "InputStream") as silent, patch("audio.session.monotonic", side_effect=[0, 100, 200]):
+            silent.return_value.start.side_effect = stop.set
             silent.return_value.latency = 0.1
             with self.assertRaisesRegex(AudioStreamError, "timed out"):
                 self.session.record_until(stop, max_seconds=1)

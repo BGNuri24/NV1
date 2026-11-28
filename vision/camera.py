@@ -91,6 +91,7 @@ class LocalCamera:
         self.stop = Event()
         self.lock = Lock()
         self.collecting = True
+        self.waiting_since: float | None = None
         self.latest: tuple[float, np.ndarray] | None = None
         self.failure = ""
         self.resources = ExitStack()
@@ -99,7 +100,7 @@ class LocalCamera:
         try:
             self.estimator = FaceEstimator(self.settings.model)
             self.resources.callback(self.estimator.close)
-            self.started = monotonic()
+            self.waiting_since = monotonic()
             self.reader = Thread(target=self._capture, name="local-webcam", daemon=True)
             self.reader.start()
             self.resources.callback(self._stop_reader)
@@ -121,6 +122,7 @@ class LocalCamera:
         with self.lock:
             self.collecting = enabled
             self.latest = None
+            self.waiting_since = monotonic() if enabled else None
 
     def _capture(self) -> None:
         cv = self.estimator.cv
@@ -153,10 +155,11 @@ class LocalCamera:
             if self.failure:
                 raise CameraError(self.failure)
             latest = self.latest
+            waiting_since = self.waiting_since
         now = monotonic()
         if latest is None:
-            if now - self.started > 5:
-                raise CameraError("Timed out opening the webcam.")
+            if waiting_since is not None and now - waiting_since > 5:
+                raise CameraError("Timed out waiting for webcam frames.")
             return None
         at, frame = latest
         if now - at > 1:
