@@ -35,6 +35,18 @@ def detect(poses, sensitivity=1.0):
 
 
 class GestureTests(unittest.TestCase):
+    def test_gentler_calibration_recognizes_smaller_deliberate_movements(self):
+        nod = [Pose(7.5 * sin(pi * i / 20), 0, 0) for i in range(21)]
+        shake = [Pose(0, 8 * sin(2 * pi * i / 24), 0) for i in range(25)]
+        for motion, expected in ((nod, Gesture.NOD), (shake, Gesture.SHAKE)):
+            trace = [CENTER] * 12 + motion + [CENTER] * 12
+            for ranges, result in (({}, []), ({"pitch_range": 9, "yaw_range": 10}, [expected])):
+                with self.subTest(expected=expected, ranges=ranges):
+                    tracker = AirPodsGestureTracker(1.0, **ranges)
+                    detections = [event for i, pose in enumerate(trace)
+                                  if (event := tracker.update(i * 0.04, pose)) is not None]
+                    self.assertEqual(detections, result)
+
     def test_airpods_single_smooth_nod_allows_either_axis_sign_and_different_paces(self):
         for direction, steps in [(-1, 13), (1, 24)]:
             with self.subTest(direction=direction, steps=steps):

@@ -53,7 +53,7 @@ After the private preview, click **Preview** beside an option or press **1**, **
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\launch.ps1 -Offline -AirPodsStem
 ```
 
-This opens **NV1 · AirPods stem test** on the Devices page with **AirPods sequential review** selected. The microphone stays off until you start listening.
+This opens **NV1** on the Devices page with **AirPods sequential review** selected. The microphone stays off until you start listening.
 
 1. Pair the AirPods and select them as **Private output**. Open **Test AirPods buttons**. Squeeze once and wait for the result, then try two separate squeezes about one second apart.
 2. Open **Communication**, start listening, and speak. NV1 reads each option number and sentence privately. Once the sentence finishes, squeeze once to reject it and hear the next option. To speak the current option, squeeze twice about one second apart after the sentence. The squeeze instructions stay on screen. **Reject preview** and **Confirm and speak** provide the same actions on screen.
@@ -78,9 +78,10 @@ Each turn works like this:
 ### Test camera-free AirPods head motion
 
 1. Wear both connected AirPods Pro 3, stop listening and open **Devices → Calibrate AirPods**. NV1 uses the installed WPods Service to read the AirPods sensors. If another program has the accessory channel open, exit the WPods tray app or close the old calibration window and try again.
-2. Nod yes repeatedly at a comfortable pace until the screen says **Keep shaking**. Then shake your head no repeatedly until calibration finishes. NV1 uses several consistent movements per step to learn the direction and range. Switch motions as soon as the prompt changes.
-3. The check keeps the camera, microphone, and speakers closed. Press **Escape** or **Cancel** to stop. Use **Test gestures** to check the learned settings again or **Calibrate AirPods** to teach new movements after reseating the earbuds.
-4. When both gestures pass, select the calibrated AirPods as **Private output** if you haven't already. Start listening from the calibration window or Communication. After the private preview ends, wait for **Ready**. Give one natural nod to speak, or a gentle shake from either side to skip. A held tilt does not confirm. If tracking pauses, wait for **Ready** again and repeat the gesture.
+2. Look comfortably at the screen for the resting-position check. On **MOVE NOW**, teach NV1 your usual nods, then repeat the same motion with smaller nods. Do the same for shakes. NV1 compares the examples for a consistent direction and uses the smaller range to set sensitivity.
+3. Follow **LOOK DOWN**, **KEEP LOOKING DOWN**, and **LOOK BACK UP**. This checks that a held glance leaves the preview private.
+4. Wait for **MOVE NOW**, then give one nod. At the next prompt, wait for **MOVE NOW** again and give one shake. The screen explains a missed attempt. The rehearsal uses the Communication detector with the camera, microphone, and speakers closed. **Escape** cancels.
+5. After all checks pass, select the calibrated AirPods as **Private output** and start listening. Wait for **Ready** after each private preview, then give one natural nod to speak or a gentle shake to skip. If you change gesture sensitivity, run **Test gestures** to verify the new setting.
 
 **Motion trace.** If nods or shakes do nothing during speech review, start NV1 with the trace on. After each decision window, the notice line shows how many motion samples arrived, how old the oldest one was, gaps, detected gestures and discarded gestures. Only these counts are shown. No poses or samples are displayed or saved.
 

@@ -126,7 +126,7 @@ class WearerAxes:
 
 
 def repeated_direction(
-    neutral: np.ndarray, samples: list[OrientationSample], *, side_to_side: bool,
+    neutral: np.ndarray, samples: list[OrientationSample], *, side_to_side: bool, explain: bool = False,
 ) -> np.ndarray | None:
     """Estimate the axis and typical range from several continuous, intentional excursions."""
     valid = [sample for sample in samples if sample.quaternion is not None]
@@ -140,13 +140,21 @@ def repeated_direction(
     centered = vectors - np.mean(vectors, axis=0)
     _, spreads, directions = np.linalg.svd(centered, full_matrices=False)
     if spreads[0] ** 2 < 0.90 * float(spreads @ spreads):
+        if explain:
+            raise ValueError("Use one direction. Nod up and down or shake left and right, as shown above.")
         return None
     axis = directions[0]
     projected = vectors @ axis
     low, high = np.percentile(projected, (8, 92))
     span = high - low
     amplitude = span / 2 if side_to_side else span
-    if not (7.0 if side_to_side else 6.0) <= amplitude <= 65.0:
+    if amplitude < (7.0 if side_to_side else 6.0):
+        if explain:
+            raise ValueError("Move a little farther if comfortable, and keep repeating.")
+        return None
+    if amplitude > 65.0:
+        if explain:
+            raise ValueError("Use a smaller movement and keep repeating.")
         return None
 
     low_band, high_band = low + span * 0.22, high - span * 0.22

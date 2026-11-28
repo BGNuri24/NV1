@@ -49,6 +49,13 @@ class Gesture(Enum):
     SHAKE = auto()
 
 
+class GestureMiss(Enum):
+    SMALL = auto()
+    MIXED = auto()
+    SLOW = auto()
+    HELD = auto()
+
+
 class Phase(Enum):
     CENTER = auto()
     READY = auto()
@@ -153,8 +160,9 @@ class AirPodsGestureTracker(GestureTracker):
         self.resting_pose: Pose | None = None
         self._discard_movement()
 
-    def _discard_movement(self) -> None:
+    def _discard_movement(self, miss: GestureMiss | None = None) -> None:
         self.phase = Phase.CENTER
+        self.miss = miss
         self.held_since = None
         self.peak = 0.0
         self.nod_samples: deque[tuple[float, float]] = deque()
@@ -200,7 +208,7 @@ class AirPodsGestureTracker(GestureTracker):
         yaw = relative.yaw / self.yaw_threshold
         centered = abs(pitch) <= 0.43 and abs(yaw) <= 0.49
         if not relative.facing_camera() or abs(relative.roll) > 13:
-            self._discard_movement()
+            self._discard_movement(GestureMiss.MIXED)
             return None
         if self.phase is Phase.CENTER:
             if self._held(centered, at, 0.14):
@@ -215,12 +223,16 @@ class AirPodsGestureTracker(GestureTracker):
             self.sign = 1 if dominant > 0 else -1
             self.started = at
             self.phase = Phase.FIRST
+            self.miss = None
 
         movement, cross = (pitch, yaw) if self.axis is Gesture.NOD else (yaw, pitch)
         movement *= self.sign
         elapsed = at - self.started
-        if abs(cross) > max(0.52, abs(movement) * 0.65) or elapsed > (1.25 if self.axis is Gesture.NOD else 2.5):
-            self._discard_movement()
+        if abs(cross) > max(0.52, abs(movement) * 0.65):
+            self._discard_movement(GestureMiss.MIXED)
+            return None
+        if elapsed > (1.25 if self.axis is Gesture.NOD else 2.5):
+            self._discard_movement(GestureMiss.SLOW)
             return None
         self.peak = max(self.peak, movement)
         paused_nod = self.axis is Gesture.NOD and self._paused_nod(at, movement)
@@ -233,7 +245,7 @@ class AirPodsGestureTracker(GestureTracker):
                 self.phase = Phase.RETURN if self.axis is Gesture.NOD else Phase.OPPOSITE
                 self.held_since = None
             elif movement < 0.45:
-                self._discard_movement()
+                self._discard_movement(GestureMiss.SMALL)
         elif self.phase is Phase.OPPOSITE:
             if self.axis is Gesture.SHAKE:
                 if self._held(movement <= -0.42 and self.peak - movement >= 1.55, at, 0.04):
@@ -246,7 +258,7 @@ class AirPodsGestureTracker(GestureTracker):
             elif self.center_again_since is None:
                 self.center_again_since = at
             elif at - self.center_again_since >= 0.14:
-                self._discard_movement()
+                self._discard_movement(GestureMiss.HELD)
         elif self._held(centered, at, 0.10) and elapsed >= 0.18:
             return self._finish(at)
         return None

@@ -1,13 +1,21 @@
 """Guide the wearer through an in-app WPods calibration."""
 
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import Event, Thread
 from time import monotonic
 
-from vision.airpods_bridge import motion_pipe, read_frames, stream_motion
+import numpy as np
+
+from vision.airpods_bridge import motion_pipe, read_frames, read_pose, stream_motion
 from vision.airpods_motion import CalibratedAirPodsMotion
 from vision.airpods_pose import WearerAxes, motion_samples, repeated_direction
+
+CALIBRATION_STEPS = 5
+
+
+class MotionCalibrationRejected(RuntimeError):
+    """The learned motions must be retaught before gestures can be enabled."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -16,11 +24,13 @@ class MotionStep:
     title: str
     instruction: str
     detail: str = ""
+    total: int = 2
+    cue: str = ""
 
-_NOD = MotionStep(1, "Keep nodding", "Nod yes several times at a comfortable pace.",
-                  "Keep moving until this step changes.")
-_SHAKE = MotionStep(2, "Keep shaking", "Shake your head no several times at a comfortable pace.",
-                    "Keep moving until calibration is complete.")
+_NOD = MotionStep(1, "Learn your nod", "Look ahead. Dip your chin down, then lift it back to where you started.",
+                  "Repeat at a comfortable pace until the screen changes.", CALIBRATION_STEPS, "MOVE NOW")
+_SHAKE = MotionStep(2, "Learn your shake", "Turn toward one shoulder, then the other. Keep your chin level.",
+                    "Repeat at a comfortable pace until the screen changes.", CALIBRATION_STEPS, "MOVE NOW")
 
 
 def _read_samples(pipe, stop, until, samples, *, check=None):
@@ -38,8 +48,10 @@ def _read_samples(pipe, stop, until, samples, *, check=None):
 
 def _demonstrate(pipe, stop, events, step, check):
     events.put(("motion_step", step))
+    shown = step
 
     def recognize(samples):
+        nonlocal shown
         if not samples:
             return None
         newest = samples[-1].timestamp_ns
@@ -49,7 +61,11 @@ def _demonstrate(pipe, stop, events, step, check):
         for window in (recent, samples):
             try:
                 learned = check(window)
-            except ValueError:
+            except ValueError as exc:
+                hint = replace(step, detail=str(exc))
+                if hint != shown:
+                    events.put(("motion_step", hint))
+                    shown = hint
                 continue
             if learned is not None:
                 return learned
@@ -59,6 +75,30 @@ def _demonstrate(pipe, stop, events, step, check):
     if result is None:
         raise RuntimeError(f"{step.title} timed out. Try a clear, comfortable movement and keep repeating it.")
     return result
+
+
+def _learn_direction(pipe, stop, events, step, estimate):
+    typical = _demonstrate(pipe, stop, events, step, estimate)
+    gentle_step = replace(step, instruction="Repeat the same motion with a smaller, comfortable movement.",
+                          cue="SMALLER MOVEMENTS")
+
+    def match(samples):
+        gentle = estimate(samples)
+        if gentle is None:
+            return None
+        return _combine_examples(typical, gentle)
+
+    return _demonstrate(pipe, stop, events, gentle_step, match)
+
+
+def _combine_examples(typical, gentle):
+    usual_range, small_range = np.linalg.norm(typical), np.linalg.norm(gentle)
+    first, second = typical / usual_range, gentle / small_range
+    alignment = float(first @ second)
+    if abs(alignment) < 0.90:
+        raise ValueError("Repeat the same gesture. NV1 is seeing movement in a different direction.")
+    direction = first + (second if alignment >= 0 else -second)
+    return min(usual_range, small_range) * direction / np.linalg.norm(direction)
 
 
 def _forward_motion(address, pipe, connection, axes, finished, source, events):
@@ -135,21 +175,25 @@ def guided_motion(settings, address, stop, events):
     """Keep the calibrated stream alive while the dashboard owns this context."""
     with ExitStack() as setup:
         pipe = setup.enter_context(motion_pipe(address, cancelled=stop.is_set))
-        neutral = _read_samples(
-            pipe, stop, monotonic() + 5.0, [],
-            check=lambda samples: next((sample.quaternion for sample in samples if sample.quaternion is not None), None),
-        )
+        events.put(("motion_step", MotionStep(0, "Find your resting position",
+                                             "Sit comfortably and look at the screen. Keep your head still for a moment.",
+                                             "Wear both AirPods. The next step will appear automatically.",
+                                             CALIBRATION_STEPS, "HOLD STILL")))
+        neutral, error = read_pose(pipe, stop.is_set)
         if neutral is None:
-            raise RuntimeError("No motion from the AirPods. Wear both earbuds and try again.")
+            raise RuntimeError(error)
 
-        pitch = _demonstrate(pipe, stop, events, _NOD,
-                             lambda samples: repeated_direction(neutral, samples, side_to_side=False))
+        pitch = _learn_direction(pipe, stop, events, _NOD,
+                                 lambda samples: repeated_direction(neutral, samples, side_to_side=False, explain=True))
 
-        def learn_shake(samples):
-            yaw = repeated_direction(neutral, samples, side_to_side=True)
-            return WearerAxes.from_directions(neutral, pitch, yaw) if yaw is not None else None
+        def estimate_shake(samples):
+            yaw = repeated_direction(neutral, samples, side_to_side=True, explain=True)
+            if yaw is not None:
+                WearerAxes.from_directions(neutral, pitch, yaw)
+            return yaw
 
-        axes = _demonstrate(pipe, stop, events, _SHAKE, learn_shake)
+        yaw = _learn_direction(pipe, stop, events, _SHAKE, estimate_shake)
+        axes = WearerAxes.from_directions(neutral, pitch, yaw)
         if stop.is_set():
             raise InterruptedError("Motion test cancelled.")
         bridge = CalibratedMotionBridge(address, axes, settings, events)

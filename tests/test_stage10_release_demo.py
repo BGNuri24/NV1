@@ -2,9 +2,10 @@ import importlib.util
 import unittest
 from time import monotonic, sleep
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from uuid import uuid4
 
-from core.workflow import Decision, State
+from core.workflow import Confirmation, Decision, State, WorkflowView
 
 
 @unittest.skipUnless(importlib.util.find_spec("customtkinter"), "dashboard extra is unavailable")
@@ -35,6 +36,67 @@ class ReleaseDemoTests(unittest.TestCase):
             self.app.update()
             sleep(0.005)
         self.assertIs(self.app.view.state, expected)
+
+    def test_theme_switch_and_microphone_meter_follow_the_current_view(self):
+        from interface.dashboard import VOICE_SURFACE
+
+        app = self.app
+        app._apply_view(WorkflowView(state=State.LISTENING))
+        app.update()
+        app._meter(0.25)
+        deadline = monotonic() + 2
+        while app.meter.level == 0 and monotonic() < deadline:
+            app.update()
+            sleep(0.005)
+        self.assertGreater(app.meter.level, 0)
+
+        for index, theme in ((1, "Dark"), (0, "Light")):
+            app._set_theme(theme)
+            app.update()
+            self.assertEqual(app.theme_control.get(), theme)
+            self.assertEqual(app.meter.cget("background"), VOICE_SURFACE[index])
+            self.assertEqual(app.visible_page, "Communication")
+            self.assertIs(app.view.state, State.LISTENING)
+
+        app._apply_view(WorkflowView(state=State.TRANSCRIBING))
+        app._meter(0.25)
+        self.assertTrue(all(app.meter.itemcget(dot, "state") == "normal" for dot in app.meter.orbit))
+        self.assertFalse(any(app.meter.history))
+        app._apply_view(WorkflowView(state=State.AWAITING_CONFIRMATION))
+        app._meter(0.25)
+        self.assertIsNone(app.meter.animation)
+        self.assertFalse(any(app.meter.history))
+        self.assertEqual(app.peak_label.cget("text"), "— dBFS")
+
+    def test_confirmation_timer_tracks_only_the_active_preview(self):
+        app = self.app
+        app.busy = "start"
+        token = Confirmation(uuid4(), uuid4(), 130)
+        with patch("interface.dashboard.monotonic", return_value=100):
+            app._apply_view(WorkflowView(state=State.AWAITING_CONFIRMATION, confirmation=token))
+        self.assertAlmostEqual(app.gate_timer.get(), 1)
+        with patch("interface.dashboard.monotonic", return_value=115):
+            app._update_gate()
+        self.assertAlmostEqual(app.gate_timer.get(), 0.5)
+        with patch("interface.dashboard.monotonic", return_value=130):
+            app._update_gate()
+        self.assertEqual(app.gate_timer.get(), 0)
+        self.assertEqual(app.confirm.cget("state"), "disabled")
+
+    def test_confirmation_timer_waits_for_the_stem_scan_selection(self):
+        from interface.dashboard import AIRPODS_STEM_SCAN
+
+        app = self.app
+        app.busy = "start"
+        app.decide_with.set(AIRPODS_STEM_SCAN)
+        app.stem_controls = Mock()
+        with patch("interface.dashboard.monotonic", return_value=100):
+            app._apply_view(WorkflowView(state=State.AWAITING_CONFIRMATION,
+                                         confirmation=Confirmation(uuid4(), uuid4(), 110)))
+            self.assertEqual(app.gate_timer.get(), 0)
+            app._apply_view(WorkflowView(state=State.AWAITING_CONFIRMATION, stem_confirmation_option=0,
+                                         confirmation=Confirmation(uuid4(), uuid4(), 130)))
+            self.assertAlmostEqual(app.gate_timer.get(), 1)
 
     def test_offline_demo_rejects_then_confirms_and_reuses_only_the_delivered_fixture(self):
         from interface.dashboard import DEMO_COFFEE, DEMO_MILK, DEMO_TRANSCRIPT
