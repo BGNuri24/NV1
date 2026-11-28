@@ -15,15 +15,21 @@ from audio.errors import AudioError
 from audio.session import AudioSession, validate_record_seconds
 from audio.vad import EnergyVad, SileroVad
 from config import (
-    VAD_MODEL, AudioSettings, GestureSettings, ListeningSettings, ReconstructionSettings, SynthesisSettings,
-    TranscriptionSettings,
+    VAD_MODEL, AudioSettings, GestureSettings, ListeningSettings, MotionSettings, OfflineSettings,
+    ReconstructionSettings, SynthesisSettings, TranscriptionSettings,
 )
 from core.workflow import CommunicationWorkflow, Confirmation, Decision, State
 from interface.gesture_controls import GestureControls, calibrate
 from personalization.profile import ProfileError, ProfileStore
 from personalization.retrieval import Personalization
+from vision.airpods_motion import AirPodsMotion
 from vision.camera import CameraError, LocalCamera
 from vision.gestures import MAX_GAP, GestureTracker, Pose
+
+BUTTONS_LABEL = "Offline test · decide with the Confirm and Reject buttons"
+MOTION_LABEL = "Offline test · decide with an AirPods nod or shake"
+# Local models are large. Each worker process loads them once and reuses them across sessions.
+_local_providers: dict[OfflineSettings, tuple] = {}
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +45,51 @@ class SessionOptions:
     voice_speed: float | None
     consent: tuple[bool, bool, bool]
     personalize: bool
+    offline: bool = False
+    motion: MotionSettings | None = None
+
+
+def _local(settings: OfflineSettings) -> tuple:
+    """Build the offline transcriber, reconstructor and synthesizer. Imports stay lazy for cloud users."""
+    if settings not in _local_providers:
+        from ai.local_reconstruction import LocalLlamaReconstructor
+        from ai.local_synthesis import WindowsSapiSynthesizer
+        from ai.local_transcription import LocalWhisperTranscriber
+
+        transcriber = LocalWhisperTranscriber(settings)
+        reconstructor = LocalLlamaReconstructor(settings)
+        synthesizer = WindowsSapiSynthesizer(settings.voice)
+        # Load both models before the first turn so the first preview is not delayed by setup.
+        transcriber._load()
+        reconstructor.warm_up()
+        _local_providers[settings] = transcriber, reconstructor, synthesizer
+    return _local_providers[settings]
+
+
+def _providers(options: "SessionOptions") -> tuple:
+    if options.offline:
+        return _local(OfflineSettings.load())
+    if not all(options.consent):
+        raise ValueError("Enable all three cloud processing permissions in Devices to start.")
+    asr, reconstruction, synthesis = options.consent
+    asr_settings = TranscriptionSettings.load(language=options.language, cloud_consent=asr)
+    if not asr_settings.api_key:
+        raise ValueError("Set OPENAI_API_KEY in the local .env file to start a live session.")
+    return (
+        OpenAITranscriber(asr_settings),
+        OpenAIReconstructor(ReconstructionSettings.load(cloud_consent=reconstruction)),
+        OpenAISynthesizer(SynthesisSettings.load(
+            voice=options.voice, speed=options.voice_speed, cloud_consent=synthesis,
+        )),
+    )
+
+
+def _speak_privately(audio: AudioSession, synthesizer, text: str, stop) -> None:
+    """Read a prompt in the earbuds only. It never creates a confirmation, so it can never reach the speakers."""
+    if stop.is_set() or not text:
+        return
+    clip = synthesizer.synthesize(text, stop)
+    audio.play_preview(audio.output_routes(), clip, stop)
 
 
 def airpods_status(devices: list[Device]) -> str:
@@ -99,17 +150,9 @@ def _session(options: SessionOptions, manual: bool, decisions, events, stop, neu
     def notify(message: str) -> None:
         events.put(("notice", message))
 
-    if not all(options.consent):
-        raise ValueError("Enable all three cloud processing permissions in Devices to start.")
-    asr, reconstruction, synthesis = options.consent
-    asr_settings = TranscriptionSettings.load(language=options.language, cloud_consent=asr)
-    if not asr_settings.api_key:
-        raise ValueError("Set OPENAI_API_KEY in the local .env file to start a live session.")
-    transcriber = OpenAITranscriber(asr_settings)
-    reconstructor = OpenAIReconstructor(ReconstructionSettings.load(cloud_consent=reconstruction))
-    synthesizer = OpenAISynthesizer(SynthesisSettings.load(
-        voice=options.voice, speed=options.voice_speed, cloud_consent=synthesis,
-    ))
+    if options.offline:
+        notify("Loading the local speech models…")
+    transcriber, reconstructor, synthesizer = _providers(options)
     detector = None
     if not manual:
         if options.detector == "Silero":
@@ -152,7 +195,17 @@ def _session(options: SessionOptions, manual: bool, decisions, events, stop, neu
 
     with ExitStack() as stack:
         controls = None
-        if options.gestures is not None and not stop.is_set():
+        if options.motion is not None and not stop.is_set():
+            try:
+                motion = stack.enter_context(AirPodsMotion(options.motion))
+                tracker = calibrate(motion, stop=stop, notice=notify,
+                                    prompt="Look straight ahead and hold your head still for one second.")
+                controls = GestureControls(motion, tracker, notice=notify)
+                controls.disarm()
+            except CameraError as exc:
+                stack.close()
+                notify(f"{exc} Use the Confirm and Reject buttons.")
+        elif options.gestures is not None and not stop.is_set():
             try:
                 camera = stack.enter_context(LocalCamera(options.gestures))
                 tracker = (calibrate(camera, stop=stop, notice=notify) if neutral is None
@@ -162,6 +215,8 @@ def _session(options: SessionOptions, manual: bool, decisions, events, stop, neu
             except CameraError as exc:
                 stack.close()
                 notify(f"{exc} Manual confirmation is available.")
+        if options.offline:
+            events.put(("mode", MOTION_LABEL if controls is not None and options.motion is not None else BUTTONS_LABEL))
         observer = Thread(target=observe, name="dashboard-telemetry", daemon=True)
         observer.start()
         try:
@@ -175,6 +230,12 @@ def _session(options: SessionOptions, manual: bool, decisions, events, stop, neu
                 events.put(("view", view))
                 if view.message:
                     notify(view.message)
+                if options.offline and controls is not None and controls.failed:
+                    controls = None
+                    events.put(("mode", BUTTONS_LABEL))
+                if options.offline and view.state is State.CLARIFICATION_REQUIRED and view.transcript:
+                    # Ask to rephrase in the earbuds. Noise with no recognized words stays silent.
+                    _speak_privately(audio, synthesizer, view.message, stop)
                 if manual or view.state is State.ERROR or stop.wait(options.listening.resume_delay_seconds):
                     break
                 workflow.acknowledge()

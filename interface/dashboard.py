@@ -14,9 +14,9 @@ from uuid import uuid4
 import customtkinter as ctk
 from pydantic import ValidationError
 
-from config import SYNTHESIS_VOICES, AudioSettings, GestureSettings, ListeningSettings
+from config import SYNTHESIS_VOICES, AudioSettings, GestureSettings, ListeningSettings, MotionSettings
 from core.workflow import Confirmation, Decision, State, WorkflowView
-from interface.dashboard_runtime import SessionOptions, airpods_status, worker
+from interface.dashboard_runtime import BUTTONS_LABEL, SessionOptions, airpods_status, worker
 from personalization.profile import Profile
 
 
@@ -48,6 +48,8 @@ STATE_LABEL = {
     State.ERROR: "Session paused",
 }
 PLACEHOLDER = "Choose a device"
+AIRPODS_MOTION = "AirPods nod / shake"
+BUTTONS_ONLY = "Buttons only"
 _ESCAPES = {"\\": "\\", "r": "\r", "n": "\n", "u2192": "→", "u007c": "|"}
 
 
@@ -145,12 +147,16 @@ class AudioMeter(Canvas):
 
 
 class Dashboard(ctk.CTk):
-    def __init__(self, *, demo=False):
+    def __init__(self, *, demo=False, offline=False):
         super().__init__(fg_color=BG)
-        self.title("NV1")
+        self.title("NV1 · offline test" if offline else "NV1")
         self.geometry("1150x820")
         self.minsize(970, 670)
         self.demo = demo
+        self.offline = offline and not demo
+        # Offline mode starts listening by itself once all three audio routes are selected.
+        self.auto_listen = self.offline
+        self.mode = StringVar(value=BUTTONS_LABEL if self.offline else "")
         self.busy = ""
         self.view = WorkflowView()
         self.sent = None
@@ -222,8 +228,8 @@ class Dashboard(ctk.CTk):
                                           scrollbar_button_color=EDGE, scrollbar_button_hover_color=BLUE)
             self.pages[name] = page
             build(page)
-        if self.demo:
-            label(sidebar, "SIMULATED DEMO", size=12, bold=True, color=ORANGE).pack(
+        if self.demo or self.offline:
+            label(sidebar, "SIMULATED DEMO" if self.demo else "OFFLINE TEST", size=12, bold=True, color=ORANGE).pack(
                 side="bottom", anchor="w", padx=25, pady=(0, 23),
             )
         self._show("Communication")
@@ -249,6 +255,8 @@ class Dashboard(ctk.CTk):
         header = ctk.CTkFrame(hero, fg_color="transparent")
         header.pack(fill="x", padx=20, pady=(14, 1))
         label(header, size=13, color=CYAN, textvariable=self.airpods).pack(side="left")
+        if self.offline:
+            label(hero, size=13, bold=True, color=ORANGE, textvariable=self.mode).pack(anchor="w", padx=20)
         self.state_label = label(hero, "Microphone off", size=28, bold=True)
         self.state_label.pack(anchor="w", padx=20, pady=(2, 0))
         self.meter = AudioMeter(hero)
@@ -336,6 +344,17 @@ class Dashboard(ctk.CTk):
         self.camera = StringVar(value="Off")
         self.camera_menu = self._field(routes, "Camera", self.camera, ["Off", *(f"Camera {index}" for index in range(5))])
         self.session_settings.extend((self.mic_menu, self.private_menu, self.public_menu, self.camera_menu))
+        self.decide_with = StringVar(value=AIRPODS_MOTION)
+        if self.offline:
+            self.camera_menu.configure(state="disabled")
+            self.session_settings.append(self._field(
+                routes, "Decide with · offline test", self.decide_with, [AIRPODS_MOTION, BUTTONS_ONLY],
+            ))
+            label(routes, "AirPods gestures need a head-motion bridge that sends OpenTrack UDP to 127.0.0.1:4242. "
+                  "Without it, the Confirm and Reject buttons decide, and the Communication page says so.",
+                  size=12, color=MUTED, wraplength=600).pack(fill="x", padx=16, pady=(2, 0))
+        for variable in (self.mic, self.private, self.public):
+            variable.trace_add("write", lambda *_: self.after_idle(self._maybe_auto_start))
         actions = ctk.CTkFrame(routes, fg_color="transparent")
         actions.pack(fill="x", padx=16, pady=12)
         for title, action in (
@@ -359,11 +378,17 @@ class Dashboard(ctk.CTk):
         self.cancel_device.pack(anchor="w", padx=16, pady=(0, 12))
         consent = card(page)
         consent.pack(fill="x", padx=12, pady=8)
-        label(consent, "Cloud permissions", size=17, bold=True).pack(fill="x", padx=16, pady=(10, 0))
         self.consent = tuple(BooleanVar(value=False) for _ in range(3))
-        for text, variable in zip(("Send recorded audio for transcription", "Send text for reconstruction",
-                                   "Send the candidate sentence for voice synthesis"), self.consent):
-            self.session_settings.append(self._switch(consent, text, variable))
+        if self.offline:
+            label(consent, "Offline processing", size=17, bold=True).pack(fill="x", padx=16, pady=(10, 0))
+            label(consent, "Transcription, interpretation and the preview voice run on this PC. "
+                  "Audio and text are not sent to any service, and no API key is used.",
+                  size=13, color=MUTED, wraplength=600).pack(fill="x", padx=16, pady=(0, 12))
+        else:
+            label(consent, "Cloud permissions", size=17, bold=True).pack(fill="x", padx=16, pady=(10, 0))
+            for text, variable in zip(("Send recorded audio for transcription", "Send text for reconstruction",
+                                       "Send the candidate sentence for voice synthesis"), self.consent):
+                self.session_settings.append(self._switch(consent, text, variable))
         label(page, textvariable=self.notice, size=13, color=MUTED, wraplength=680).pack(fill="x", padx=16, pady=8)
 
     def _build_access(self, page):
@@ -470,11 +495,15 @@ class Dashboard(ctk.CTk):
             audio = self._selected_audio()
             if not all((audio.microphone, audio.private_output, audio.public_output)):
                 raise ValueError("Select a microphone, private output, and public output in Devices.")
+            sensitivity = float(self.access["sensitivity"].get())
+            motion = (MotionSettings(sensitivity=sensitivity)
+                      if self.offline and self.decide_with.get() == AIRPODS_MOTION else None)
             options = SessionOptions(
                 audio=audio,
                 listening=ListeningSettings(silence_seconds=float(self.access["silence"].get()),
                                             gain=float(self.access["gain"].get())),
-                gestures=self._selected_camera(),
+                gestures=None if self.offline else self._selected_camera(),
+                offline=self.offline, motion=motion,
                 confirmation_seconds=float(self.access["deadline"].get()), manual_seconds=5,
                 detector=self.access["detector"].get(), language=self.access["language"].get().strip() or None,
                 voice=self.access["voice"].get(), voice_speed=float(self.access["speed"].get()),
@@ -486,7 +515,21 @@ class Dashboard(ctk.CTk):
             return
         self._apply_view(WorkflowView())
         self.notice.set("Opening the session. The microphone can pick up nearby speech.")
+        if self.offline:
+            self.mode.set(BUTTONS_LABEL)
+            self.notice.set("Loading the local models. The first start can take about a minute.")
         self._request("manual" if manual else "start", options)
+
+    def _maybe_auto_start(self):
+        """Start listening once, without a click, as soon as offline mode has all three routes."""
+        if not self.auto_listen or self.busy or self.closing:
+            return
+        audio = self._selected_audio()
+        if not all((audio.microphone, audio.private_output, audio.public_output)):
+            self.notice.set("Select the microphone, AirPods output and speakers in Devices. Listening then starts by itself.")
+            return
+        self.auto_listen = False
+        self._start(False)
 
     def _calibrate(self):
         try:
@@ -682,6 +725,8 @@ class Dashboard(ctk.CTk):
                 self.notice.set("Camera scan complete." if value else "Windows found no webcam at indices 0–4.")
             elif name == "profile":
                 self._load_profile(value)
+            elif name == "mode":
+                self.mode.set(value)
             elif name in ("notice", "error"):
                 self.notice.set(value)
             elif name == "finished":
@@ -694,6 +739,8 @@ class Dashboard(ctk.CTk):
                         self.notice.set("Session stopped. Microphone off.")
                 if value in ("devices", "cameras") and self.visible_page == "Memory" and not self.profile_loaded:
                     self._request("profile_load")
+                if value == "devices":
+                    self._maybe_auto_start()
         self._update_gate()
         if not self.process.is_alive():
             self.busy = "offline"
@@ -842,11 +889,14 @@ class Dashboard(ctk.CTk):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="main.py dashboard", description=__doc__)
-    parser.add_argument("--demo", action="store_true", help="Show clearly labeled simulated speech and device state.")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--demo", action="store_true", help="Show clearly labeled simulated speech and device state.")
+    modes.add_argument("--offline", action="store_true",
+                       help="Real microphone with local models only. Listening starts automatically.")
     args = parser.parse_args(argv)
     ctk.set_appearance_mode("dark")
     try:
-        Dashboard(demo=args.demo).mainloop()
+        Dashboard(demo=args.demo, offline=args.offline).mainloop()
     except TclError as exc:
         parser.exit(1, f"Dashboard could not open Tk. Use Windows Python with Tcl/Tk available. {exc}\n")
     return 0

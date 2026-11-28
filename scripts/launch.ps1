@@ -1,12 +1,20 @@
 [CmdletBinding()]
-param([switch]$Demo, [switch]$Check)
+param([switch]$Demo, [switch]$Offline, [switch]$Check)
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $python = Join-Path $repo '.venv311\Scripts\python.exe'
 if (!(Test-Path -LiteralPath $python -PathType Leaf)) {
-    [Console]::Error.WriteLine('Run scripts\setup.ps1 first. Use -DemoOnly for the simulated dashboard.')
+    [Console]::Error.WriteLine('Run scripts\setup.ps1 first. Use -DemoOnly for the simulated dashboard or -Offline for local models.')
     exit 1
+}
+if ($Demo -and $Offline) {
+    [Console]::Error.WriteLine('Choose either -Demo or -Offline.')
+    exit 1
+}
+if ($Offline) {
+    # Local model files only. The libraries must never try to download anything.
+    $env:HF_HUB_OFFLINE = '1'
 }
 
 Push-Location -LiteralPath $repo
@@ -15,18 +23,27 @@ try {
         & $python -m pip check
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         $checkImports = 'import tkinter; tkinter.Tcl(); import interface.dashboard'
-        if (!$Demo) {
+        $models = @()
+        if ($Offline) {
+            $checkImports += '; import onnxruntime, faster_whisper, llama_cpp, comtypes'
+            $models = @('.tools\silero_vad.onnx', '.tools\whisper-small.en\model.bin', '.tools\qwen2.5-1.5b-instruct-q4_k_m.gguf')
+        } elseif (!$Demo) {
             $checkImports += '; import cv2, mediapipe, onnxruntime'
-            foreach ($model in @('.tools\face_landmarker.task', '.tools\silero_vad.onnx')) {
-                if (!(Test-Path -LiteralPath $model -PathType Leaf)) { throw "Missing $model. Run scripts\setup.ps1." }
+            $models = @('.tools\face_landmarker.task', '.tools\silero_vad.onnx')
+        }
+        foreach ($model in $models) {
+            if (!(Test-Path -LiteralPath $model -PathType Leaf)) {
+                throw "Missing $model. Run scripts\setup.ps1$(if ($Offline) { ' -Offline' })."
             }
         }
         & $python -c $checkImports
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        Write-Host 'Local launch requirements passed. Device routing and API access require a live check.'
+        if ($Offline) { Write-Host 'Offline launch requirements passed. Device routing requires a live check.' }
+        else { Write-Host 'Local launch requirements passed. Device routing and API access require a live check.' }
     } else {
         $arguments = @('main.py', 'dashboard')
         if ($Demo) { $arguments += '--demo' }
+        if ($Offline) { $arguments += '--offline' }
         & $python @arguments
         exit $LASTEXITCODE
     }
