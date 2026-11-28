@@ -518,3 +518,40 @@ Real localhost UDP packets drove nod → confirm and shake → reject, ignored m
 | 4 | No movement | Timeout, speakers silent |
 | 5 | Nod while option 1 is still playing, then hold still | Ignored, no decision |
 | 6 | Put the AirPods in the case during review | Speakers silent, error or button fallback shown |
+
+### AirPods calibration with live verification
+
+- Calibration learns usual and smaller repetitions for both nod and shake. It checks that the two examples agree on direction and uses the smaller measured range. A direction mismatch asks for another example.
+- The app then requires three fresh nods and three fresh shakes through the Communication detector. It shows the accepted count, prompts for a smaller final example, and shows when a movement is missed or misread. A failed check leaves gesture confirmation disabled. A retry can reuse the learned directions and range.
+- After changing gesture sensitivity, the app requires another gesture check before enabling that setting for Communication.
+- The paired AirPods reached the first screen in a live check, and the updated Windows dashboard reopened on Devices. The wearer's full calibration and conversation test remain pending.
+- All 209 Windows tests passed. Coverage includes smaller movements recognized with the learned range, mismatched gestures during verification, and keeping AirPods decisions disabled when a live check fails.
+
+### Guided AirPods rehearsal and accidental-motion check
+
+- The wizard captures a steady starting position, then guides regular and smaller demonstrations of both gestures. It uses distinct movement and waiting cues and explains mixed, small, slow, or held motions when the detector rejects an attempt.
+- The five-step wizard requires an actual held look down and return that triggers no decision. Then it checks three individual nods and three individual shakes through the same detector used in Communication. The rehearsal has no speech output.
+- A held glance read as a decision or a shake read as a nod invalidates the calibration. Retrying starts with fresh motion examples. Automated coverage checks the instructions, a successful held glance, a missing demonstration, and a wrongly recognized gesture.
+- All 212 Windows tests passed on the final run. Live AirPods advanced from the resting-position cue to **MOVE NOW**, and the updated app reopened on Devices. The wearer's full rehearsal remains pending.
+
+- Verification now advances after one successful nod and one successful shake. The held-glance check and separate gesture teaching steps still apply.
+- All 24 targeted tests passed, including the desktop guide and the checks for wrong gestures. NV1 reopened on Devices.
+
+### Light desktop redesign
+
+- Communication, Devices, Accessibility, and Memory now use top navigation. The dashboard removes its sidebar logo and offline-test label. The title remains **NV1**, and simulated demo sessions are still labeled.
+- White surfaces, black text, and mint accents apply to the dashboard and calibration window. A Windows visual check used synthetic speech and verified the top tabs, key contrast pairs, and all three previews at the minimum window size.
+- The five targeted Windows dashboard tests passed. The full suite had one intermittent AirPods timing failure. That test passed on rerun by itself. NV1 reopened on Devices with the light theme.
+
+### Light and dark appearance with a centered microphone meter
+
+- The top bar switches between Light and Dark without leaving the current page. Both appearances share the mint accents and apply to the calibration window as well.
+- Communication centers an animated meter that follows recent microphone level readings and clears as soon as capture ends. Windows visual checks inspected both palettes and verified contrast and that all three previews fit at 970 × 670.
+- All 13 targeted dashboard tests passed. NV1 reopened on Devices with the appearance switch available.
+
+### Voice panel and dashboard motion
+
+- Communication now has a dedicated mint voice panel. A centered mic indicator pulses with real level readings, mirrored bars and traces show the recent signal, and rotating dots indicate speech processing. The level display clears when capture stops.
+- The active tab indicator travels between tabs. The confirmation bar tracks time remaining on the current preview and clears when that preview is submitted, changed, or expires.
+- Windows visual checks used synthetic microphone readings in both themes and verified contrast, tab alignment, and all three speech previews at 970 × 670.
+- All 15 targeted Windows dashboard tests passed, including the confirmation timer and AirPods scan selection. NV1 reopened on Devices.
