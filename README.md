@@ -75,7 +75,20 @@ Each turn works like this:
 4. **Confirm** plays that exact sentence once on the speakers, then listening resumes. **Reject** plays the next option privately. Rejecting every option brings a private request to rephrase, then listening resumes. The selected decision mode also accepts AirPods stem presses or head gestures as described above.
 5. A timeout plays nothing and listening resumes. A disconnected device plays nothing and pauses the session, with the error shown.
 
-**Decision source.** The Communication page shows which controls are active. The head-motion mode shows *Offline test · decide with an AirPods nod or shake* while motion is streaming and falls back to the Confirm and Reject buttons when motion stops. Windows has no user-mode API for AirPods head motion. Gestures need a separate head-motion bridge that sends OpenTrack UDP to `127.0.0.1:4242`. The bridges available on 2026-11-28 use a third-party kernel driver, and none lists AirPods Pro 3 as tested. See [PROGRESS.md](PROGRESS.md#offline-hands-free-test-mode). Look straight ahead for one second when calibration starts.
+### Test camera-free AirPods head motion
+
+1. Wear both connected AirPods Pro 3, stop listening and open **Devices → Test AirPods motion**. NV1 uses the installed WPods Service to read the AirPods sensors. If another program has the accessory channel open, exit the WPods tray app or close the old calibration window and try again.
+2. The calibration window shows **Step 1 of 5**. Follow the instruction on screen, click **Capture pose**, and hold still until it saves. The window keeps you on the same step if the pose needs another try.
+3. In steps 4 and 5, follow the on-screen cues for the nod and shake. The check keeps the camera, microphone, and speakers closed. Press **Escape** or **Cancel** to stop. Use **Recalibrate AirPods** if you reseat the earbuds and need to capture the poses again.
+4. When both gestures pass, select the calibrated AirPods as **Private output** if you haven't already. Start listening from the calibration window or Communication. After the private preview ends, face straight ahead until the confirmation panel shows **Ready**. Nod to confirm that sentence or shake to skip it. If motion pauses, wait for **Ready** again and repeat the gesture from the start.
+
+**Developer diagnostic.** Run the probe with NV1's motion test closed. The probe checks Pro 3 orientation packets, and its optional `--forward` mode sends six little-endian OpenTrack doubles to `127.0.0.1:4242`. The guided test runs entirely inside NV1. [WPods source](https://github.com/FPNDev/wpods) · [Motion request and frame format](https://github.com/FIocker/aap-head-tracker)
+
+```powershell
+$AirPodsAddress = Read-Host 'AirPods Bluetooth address'
+& .\.venv311\Scripts\python.exe -m scripts.probe_airpods_motion --address $AirPodsAddress --seconds 8
+& .\.venv311\Scripts\python.exe -m scripts.probe_airpods_motion --address $AirPodsAddress --forward
+```
 
 **Data handling.** Recordings and motion samples stay in memory. If you opt in to learning, NV1 saves the transcript and the exact wording you confirmed after speaker playback completes. Offline mode keeps this text on the PC. See [personalization](#use-and-manage-personalization-stage-7) to review or delete it.
 

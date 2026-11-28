@@ -31,7 +31,7 @@ from interface.dashboard_runtime import BUTTONS_LABEL, MOTION_LABEL, SessionOpti
 from interface.gesture_controls import GestureControls
 from interface.stem_controls import StemPress
 from personalization.profile import Profile, ProfileStore, SpeechExample
-from vision.airpods_motion import AirPodsMotion, MotionError, parse_packet
+from vision.airpods_motion import AirPodsMotion, CalibratedAirPodsMotion, MotionError, MotionSample, parse_packet
 from vision.gestures import GestureTracker, Pose
 
 
@@ -199,6 +199,42 @@ def _packet(pitch=0.0, yaw=0.0, roll=0.0):
     return struct.pack("<6d", 0, 0, 0, yaw, pitch, roll)
 
 
+class AirPodsMotionDiagnosticTests(unittest.TestCase):
+    def test_diagnostic_rearms_after_tracking_loss(self):
+        from interface.dashboard_runtime import _test_airpods_motion
+
+        stop = Event()
+        controls = Mock(failed=False, confirmation=None)
+        controls.poll.side_effect = (None, Mock(decision=Decision.CONFIRM), Mock(decision=Decision.REJECT))
+        notices = []
+        with patch("interface.dashboard_runtime.AirPodsMotion"), \
+                patch("interface.dashboard_runtime._calibrate_motion", return_value=controls):
+            self.assertTrue(_test_airpods_motion(MotionSettings(), stop, notices.append))
+        self.assertEqual(controls.arm.call_count, 3)
+        self.assertTrue(any("try the nod again" in notice for notice in notices))
+
+    def test_worker_detects_both_gestures_without_opening_audio_or_camera(self):
+        from interface.dashboard_runtime import worker
+
+        requests, decisions, events, stop = Queue(), Queue(), Queue(), Event()
+        requests.put(("motion_test", MotionSettings()))
+        requests.put(("quit", None))
+        with patch("interface.dashboard_runtime.AirPodsMotion"), \
+                patch("interface.dashboard_runtime._calibrate_motion") as calibrate, \
+                patch("interface.dashboard_runtime.AudioSession") as audio, \
+                patch("interface.dashboard_runtime.LocalCamera") as camera:
+            controls = calibrate.return_value
+            controls.poll.side_effect = (Mock(decision=Decision.CONFIRM), Mock(decision=Decision.REJECT))
+            worker(requests, decisions, events, stop)
+        results = [events.get_nowait() for _ in range(events.qsize())]
+        self.assertIn(("airpods_motion_ready", None), results)
+        self.assertIn(("finished", "motion_test"), results)
+        self.assertEqual(controls.arm.call_count, 2)
+        controls.disarm.assert_called_once()
+        audio.assert_not_called()
+        camera.assert_not_called()
+
+
 class AirPodsMotionTests(unittest.TestCase):
     def setUp(self):
         self.receiver_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -345,7 +381,8 @@ OPTIONS = ("Call Mary at 5.", "Please call Mary at 5.", "Can you call Mary at 5?
 
 class OfflineSessionTests(unittest.TestCase):
     def run_session(
-        self, script, *, listens=2, fail_preview=False, confirmation_seconds=1, motion=None, profile=None, stem=None
+        self, script, *, listens=2, fail_preview=False, confirmation_seconds=1, motion=None, profile=None, stem=None,
+        motion_source=None,
     ):
         """Run the real ``_session`` loop. ``script`` lists the decisions sent for successive previews."""
         audio = FakeAudio(self, listens=listens, fail_preview=fail_preview)
@@ -377,6 +414,8 @@ class OfflineSessionTests(unittest.TestCase):
                         if decision == "stale":
                             # Replay a confirmation for the option that was already rejected.
                             decisions.put((seen[0], Decision.CONFIRM))
+                        elif callable(decision):
+                            decision()
                         elif decision is not None:
                             decisions.put((value.confirmation, decision))
 
@@ -391,7 +430,7 @@ class OfflineSessionTests(unittest.TestCase):
                     patch("interface.dashboard_runtime.ProfileStore",
                           return_value=profile or Mock(spec=ProfileStore, **{"read.return_value": None})), \
                     patch("interface.dashboard_runtime.EnergyVad"):
-                _session(options, False, decisions, events, stop, None)
+                _session(options, False, decisions, events, stop, None, motion_source=motion_source)
         finally:
             guard.cancel()
             stop.set()
@@ -402,6 +441,58 @@ class OfflineSessionTests(unittest.TestCase):
             except Empty:
                 break
         return audio.events, synth.markers
+
+    def test_airpods_gestures_decide_private_previews_after_tracking_resumes(self):
+        settings = MotionSettings()
+        source = CalibratedAirPodsMotion(settings)
+        source.collect(False)
+        pitch_rest, yaw_rest = 14, -9
+        batch = []
+
+        def hold(pitch=0, yaw=0, seconds=0.22):
+            until = monotonic() + seconds
+            while monotonic() < until:
+                batch.append(MotionSample(monotonic(), Pose(pitch_rest + pitch, yaw_rest + yaw, 4)))
+                if len(batch) == 8:
+                    source.publish_batch(tuple(batch))
+                    batch.clear()
+                sleep(0.02)
+        
+        def flush():
+            source.publish_batch(tuple(batch))
+            batch.clear()
+
+        def shake_after_interruption():
+            hold(seconds=0.8)
+            hold(pitch=19)
+            flush()
+            # The continuation of this nod is unsafe because tracking went silent.
+            sleep(0.38)
+            hold(pitch=-19)
+            hold(seconds=0.8)
+            hold(yaw=20)
+            hold(yaw=-20)
+            hold(seconds=0.4)
+            flush()
+
+        def nod():
+            nonlocal pitch_rest, yaw_rest
+            pitch_rest, yaw_rest = -12, 8
+            hold(seconds=1.95)
+            hold(pitch=19)
+            hold(pitch=-19)
+            hold(seconds=0.4)
+            flush()
+
+        played, markers = self.run_session(
+            [shake_after_interruption, nod], listens=1, confirmation_seconds=6,
+            motion=settings, motion_source=source,
+        )
+        self.assertEqual(played, [("listen",), ("private", markers[OPTIONS[0]]),
+                                  ("private", markers[OPTIONS[1]]), ("public", markers[OPTIONS[1]])])
+        prompts = [value for name, value in self.events if name == "gesture_feedback"]
+        self.assertTrue(any("Waiting for AirPods motion" in message for _, message in prompts))
+        self.assertEqual(len({token for token, message in prompts if message.startswith("Ready")}), 2)
 
     def test_reject_plays_next_option_privately_and_speakers_stay_locked(self):
         played, markers = self.run_session([Decision.REJECT, None], listens=1)
@@ -571,6 +662,64 @@ class OfflineSessionTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("customtkinter"), "dashboard extra is unavailable")
 class OfflineDashboardTests(unittest.TestCase):
+    def test_calibration_window_keeps_stage_visible_during_capture(self):
+        from tkinter import TclError
+        from uuid import uuid4
+
+        from interface.airpods_calibration import MotionStep
+        from interface.dashboard import Dashboard
+
+        with patch("interface.dashboard.mp.get_context") as context:
+            context.return_value.Queue.side_effect = Queue
+            context.return_value.Event.side_effect = Event
+            try:
+                app = Dashboard(offline=True, airpods_stem=True)
+            except TclError as exc:
+                self.skipTest(f"Tk display unavailable: {exc}")
+
+        def cleanup():
+            if app.poll_handle is not None:
+                app.after_cancel(app.poll_handle)
+            app.destroy()
+
+        def poll():
+            app.after_cancel(app.poll_handle)
+            app._poll()
+            app.update_idletasks()
+
+        self.addCleanup(cleanup)
+        app.events.put(("finished", "devices"))
+        poll()
+        app._test_airpods_motion()
+        token = uuid4()
+        app.events.put(("motion_step", MotionStep(2, "Chin down", "Tilt down a little.", capture=token)))
+        poll()
+        guide = app.motion_guide
+        self.assertEqual(guide.step.cget("text"), "Step 2 of 5")
+        guide.primary.invoke()
+        self.assertEqual(app.decisions.get_nowait(), ("capture_motion_pose", token))
+        self.assertEqual(guide.step.cget("text"), "Step 2 of 5")
+        self.assertIn("Hold still", guide.instruction.cget("text"))
+        self.assertEqual(guide.primary.winfo_manager(), "")
+
+        app.events.put(("motion_step", MotionStep(5, "Try a shake", "Turn your head left.")))
+        app.events.put(("airpods_motion_ready", None))
+        app.events.put(("finished", "motion_setup"))
+        poll()
+        self.assertEqual(guide.step.cget("text"), "Step 5 of 5")
+        self.assertEqual(guide.heading.cget("text"), "AirPods gestures ready")
+        self.assertEqual(guide.primary.cget("text"), "Start listening")
+        app.mic.set("Microphone Array")
+        app.private.set("Headphones (AirPods Pro)")
+        app.public.set("Speakers (Realtek)")
+        guide.primary.invoke()
+        self.assertIsNone(app.motion_guide)
+        self.assertIsNone(app.grab_current())
+        command, options = list(app.requests.queue)[-1]
+        self.assertEqual(command, "start")
+        self.assertIsNotNone(options.motion)
+        self.assertIsNone(options.stem)
+
     def test_listening_starts_without_a_click_once_devices_are_known(self):
         from tkinter import TclError
 
