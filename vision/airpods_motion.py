@@ -22,6 +22,7 @@ from vision.gestures import MAX_GAP, Pose
 _PACKET = struct.Struct("<6d")
 FIRST_SAMPLE_SECONDS = 5.0
 STALL_SECONDS = 1.0
+SAMPLE_MAX_AGE = 0.5
 
 
 class MotionError(CameraError):
@@ -137,6 +138,10 @@ class AirPodsMotion:
 class CalibratedAirPodsMotion(AirPodsMotion):
     """Receive poses directly from the dashboard's WPods reader."""
 
+    # Sensor-stamped records arrive in Bluetooth batches, so the oldest record in a batch can be
+    # a few hundred milliseconds old on arrival. Gaps between samples still use MAX_GAP.
+    max_age = SAMPLE_MAX_AGE
+
     def __init__(self, settings: MotionSettings):
         super().__init__(settings)
         self.samples: deque[MotionSample] = deque(maxlen=32)
@@ -162,7 +167,7 @@ class CalibratedAirPodsMotion(AirPodsMotion):
         with self.lock:
             if self.failure:
                 raise MotionError(self.failure)
-            threshold = max(after, monotonic() - MAX_GAP)
+            threshold = max(after, monotonic() - self.max_age)
             while self.samples and self.samples[0].at <= threshold:
                 self.samples.popleft()
             return self.samples.popleft() if self.samples else None
