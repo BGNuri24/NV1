@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, replace
 from math import isfinite, log10
+from os import environ
 from queue import Empty
 from threading import Event, Thread
 from time import monotonic
@@ -22,7 +23,7 @@ from config import (
 )
 from core.workflow import CommunicationWorkflow, Confirmation, Decision, State, StemMode
 from interface.airpods_calibration import MotionStep, guided_motion
-from interface.gesture_controls import GestureControls, calibrate
+from interface.gesture_controls import GestureControls, MotionTrace, calibrate
 from interface.stem_controls import StemPress
 from personalization.profile import ProfileError, ProfileStore
 from personalization.retrieval import Personalization
@@ -133,7 +134,7 @@ def _cameras(stop) -> list[int]:
 
 
 def _decide(workflow, controls, decisions, stop, *, stem_mode: StemMode | None = None,
-            gesture_feedback=None) -> None:
+            gesture_feedback=None, trace=None) -> None:
     """Resolve only commands attached to the currently pending preview."""
     while (token := workflow.pending_confirmation) is not None:
         scan_unselected = stem_mode is StemMode.SCAN and workflow.view().stem_confirmation_option is None
@@ -141,6 +142,7 @@ def _decide(workflow, controls, decisions, stop, *, stem_mode: StemMode | None =
             scan_until = min(monotonic() + STEM_SCAN_SECONDS, token.expires_at - 0.05)
         if controls is not None:
             controls.arm(token)
+            controls.trace = MotionTrace()
         last_prompt = None
         try:
             while not stop.is_set() and workflow.pending_confirmation == token:
@@ -156,7 +158,14 @@ def _decide(workflow, controls, decisions, stop, *, stem_mode: StemMode | None =
                         if prompt != last_prompt:
                             gesture_feedback(token, prompt)
                             last_prompt = prompt
-                    if event is None or not 0 <= monotonic() - event.observed_at <= MAX_GAP:
+                    if event is not None and (event.confirmation != token
+                                              or not 0 <= monotonic() - event.observed_at <= MAX_GAP):
+                        # Never drop a gesture silently: the controls disarmed when they detected it,
+                        # so re-arm them for this same preview and wait for a fresh movement.
+                        controls.trace.discarded += 1
+                        controls.arm(token)
+                        event = None
+                    if event is None:
                         continue
                     requested, decision = event.confirmation, event.decision
                 if requested == token:
@@ -189,6 +198,13 @@ def _decide(workflow, controls, decisions, stop, *, stem_mode: StemMode | None =
         finally:
             if controls is not None:
                 controls.disarm()
+                if trace is not None:
+                    trace(controls.trace.summary())
+
+
+def motion_trace_enabled() -> bool:
+    """Set NV1_MOTION_TRACE=1 to show per-preview motion counts. Nothing is written to disk."""
+    return environ.get("NV1_MOTION_TRACE") == "1"
 
 
 def _calibrate_motion(motion, stop, notify, *, max_neutral=20.0) -> GestureControls | None:
@@ -402,7 +418,8 @@ def _session(options: SessionOptions, manual: bool, decisions, events, stop, neu
                     if options.offline and controls is not None:
                         events.put(("mode", MOTION_LABEL))
                 _decide(workflow, controls, decisions, stop, stem_mode=stem_mode,
-                        gesture_feedback=gesture_feedback if motion_source is not None else None)
+                        gesture_feedback=gesture_feedback if motion_source is not None else None,
+                        trace=notify if motion_trace_enabled() else None)
                 view = workflow.view()
                 events.put(("view", view))
                 if view.message:

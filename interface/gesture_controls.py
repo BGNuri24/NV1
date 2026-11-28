@@ -42,6 +42,21 @@ def calibrate(camera: LocalCamera, *, stop: Event | None = None,
     raise CameraError(f"Calibration timed out. {timeout_help}")
 
 
+@dataclass(slots=True)
+class MotionTrace:
+    """Counts for one decision window. Technical metadata only: no poses or samples are kept."""
+
+    samples: int = 0
+    max_age_ms: float = 0.0
+    gaps: int = 0
+    gestures: int = 0
+    discarded: int = 0
+
+    def summary(self) -> str:
+        return (f"Motion trace · {self.samples} samples · oldest {self.max_age_ms:.0f} ms · "
+                f"{self.gaps} gaps · {self.gestures} gestures · {self.discarded} discarded")
+
+
 class GestureControls:
     def __init__(self, camera: LocalCamera, tracker: GestureTracker, *,
                  notice: Callable[[str], None] = print, recover_tracking: bool = False):
@@ -51,6 +66,7 @@ class GestureControls:
         self.recover_tracking = recover_tracking
         self.failed = False
         self.confirmation: Confirmation | None = None
+        self.trace = MotionTrace()
 
     def arm(self, confirmation: Confirmation) -> None:
         self.tracker.reset()
@@ -68,6 +84,11 @@ class GestureControls:
         token = self.confirmation
         if self.failed or token is None or monotonic() >= token.expires_at:
             return None
+        # AirPods samples carry sensor timestamps and arrive in Bluetooth batches, so they are
+        # older on arrival than webcam frames. Sources may allow a longer age; webcams keep MAX_GAP.
+        max_age = getattr(self.camera, "max_age", MAX_GAP)
+        if not isinstance(max_age, (int, float)):
+            max_age = MAX_GAP
         for _ in range(32):
             try:
                 sample = self.camera.read(self.after)
@@ -81,22 +102,27 @@ class GestureControls:
             if now >= token.expires_at:
                 return None
             if sample is None or sample.at <= self.after:
-                if not self.seen_face or now - self.after <= MAX_GAP:
+                if not self.seen_face or now - self.after <= max_age:
                     return None
-            elif (0 <= now - sample.at <= MAX_GAP
+            elif (0 <= now - sample.at <= max_age
                   and (not self.seen_face or sample.at - self.after <= MAX_GAP)):
                 self.after = sample.at
+                self.trace.samples += 1
+                self.trace.max_age_ms = max(self.trace.max_age_ms, 1000 * (now - sample.at))
                 pose = sample.pose
                 if pose is not None and self.tracker.accepts_pose(pose):
                     self.seen_face = True
                     gesture = self.tracker.update(sample.at, pose)
                     if gesture is not None:
+                        self.trace.gestures += 1
                         self.confirmation = None
                         decision = Decision.CONFIRM if gesture is Gesture.NOD else Decision.REJECT
-                        return GestureDecision(token, decision, sample.at)
+                        # The sample's own age was checked above. Record when the decision was made.
+                        return GestureDecision(token, decision, now)
                     continue
                 if not self.seen_face:
                     return None
+            self.trace.gaps += 1
             if self.recover_tracking:
                 # A gap invalidates the movement so far. Start again from fresh samples.
                 self.arm(token)

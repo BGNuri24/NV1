@@ -82,6 +82,13 @@ Each turn works like this:
 3. In steps 4 and 5, follow the on-screen cues for the nod and shake. The check keeps the camera, microphone, and speakers closed. Press **Escape** or **Cancel** to stop. Use **Recalibrate AirPods** if you reseat the earbuds and need to capture the poses again.
 4. When both gestures pass, select the calibrated AirPods as **Private output** if you haven't already. Start listening from the calibration window or Communication. After the private preview ends, face straight ahead until the confirmation panel shows **Ready**. Nod to confirm that sentence or shake to skip it. If motion pauses, wait for **Ready** again and repeat the gesture from the start.
 
+**Motion trace.** If nods or shakes do nothing during speech review, start NV1 with the trace on. After each decision window, the notice line shows how many motion samples arrived, how old the oldest one was, gaps, detected gestures and discarded gestures. Only these counts are shown. No poses or samples are displayed or saved.
+
+```powershell
+$env:NV1_MOTION_TRACE = '1'
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\launch.ps1 -Offline
+```
+
 **Developer diagnostic.** Run the probe with NV1's motion test closed. The probe checks Pro 3 orientation packets, and its optional `--forward` mode sends six little-endian OpenTrack doubles to `127.0.0.1:4242`. The guided test runs entirely inside NV1. [WPods source](https://github.com/FPNDev/wpods) · [Motion request and frame format](https://github.com/FIocker/aap-head-tracker)
 
 ```powershell

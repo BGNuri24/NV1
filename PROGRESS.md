@@ -451,3 +451,36 @@ Real localhost UDP packets drove nod → confirm and shake → reject, ignored m
 - The screenshot showed the worker's buttons-only fallback before the first decision. With no private output selected at calibration time, NV1 used the only paired set and stored the empty output label. Comparing that label to the subsequently selected output incorrectly disabled motion. NV1 now verifies that the private endpoint belongs to the same paired AirPods and restarts their motion reader if necessary.
 - Verified on Windows that the actual AirPods endpoint resolves to the same device as single-pair discovery and that the Realtek endpoint is refused as an AirPods identity. Regression tests cover selection after calibration, a different pair, and restarting the reader without retaining old samples.
 - All 195 Windows tests passed. The updated dashboard reopened on Devices. A fresh physical Communication turn remains to be verified.
+
+### Delayed AirPods gestures during speech review
+
+- **Report:** after calibration passed, neither a nod nor a shake decided a real speech-review preview.
+- **Cause found in code:**
+  - When the gesture controls detected a movement, they disarmed themselves and stamped the event with the time of the last AirPods sample. The session loop then discarded any event older than 0.25 s.
+  - AirPods records carry sensor timestamps and arrive in Bluetooth batches, so a real gesture can already be that old when it arrives. The discarded event left the controls disarmed, so no later gesture counted for that preview.
+  - The Devices test had no age check, which explains why it passed.
+- **Simulation:** the real `_decide` loop, `GestureControls`, `AirPodsGestureTracker` and `CalibratedAirPodsMotion` were driven with 50 Hz batches. A nod confirmed with sample delays of 0, 0.05 and 0.10 s. At 0.15 s it produced no decision, and the preview could no longer be decided by gesture.
+- **Fix:**
+  - AirPods samples may be up to 0.5 s old (`SAMPLE_MAX_AGE`). Webcams keep 0.25 s, and gaps between consecutive samples still use 0.25 s.
+  - A detected gesture is stamped with the time it was decided.
+  - Any event that the session loop rejects re-arms the controls for the same preview, so the next fresh gesture still counts.
+  - Unchanged: only motion after the private preview ends counts, decisions stay bound to that preview's token, and tracking loss releases nothing.
+- **Trace:** set `NV1_MOTION_TRACE=1` to show counts per decision window. The counts are samples, oldest sample age, gaps, gestures detected and gestures discarded. No poses are kept.
+- **Tests:** all 203 automated tests passed on Windows, including 5 new tests in `tests/test_airpods_decisions.py`:
+  - a nod delayed 0 to 0.35 s confirms
+  - a shake delayed 0.2 s rejects
+  - a rejected gesture leaves the preview open for the next one
+  - motion from before the preview ended is ignored
+  - the trace shows counts only
+
+  The gesture-related suites passed three repeated runs.
+- **Physical check pending, on the PC with WPods and the AirPods.** Calibrate in Devices, start the session with the trace on, and run one turn per row. Record each result and the trace line here.
+
+| # | Action during review | Expected |
+| --- | --- | --- |
+| 1 | Nod after option 1 finishes | Option 1 plays once on the speakers, then listening resumes |
+| 2 | Shake after option 1 | Option 2 plays in the AirPods, speakers silent |
+| 3 | Shake after every option | Private request to rephrase, speakers silent, listening resumes |
+| 4 | No movement | Timeout, speakers silent |
+| 5 | Nod while option 1 is still playing, then hold still | Ignored, no decision |
+| 6 | Put the AirPods in the case during review | Speakers silent, error or button fallback shown |
