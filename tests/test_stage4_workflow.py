@@ -268,6 +268,25 @@ class PlaybackTests(unittest.TestCase):
                 self.audio._play_confirmed(ROUTES, CLIP, stop)
             play.assert_not_called()
 
+    def test_private_lead_in_preserves_every_frame_of_the_confirmed_clip(self):
+        stop = Event()
+        stream_format = StreamFormat(48000, 2)
+        with patch.object(self.audio, "output_routes", return_value=ROUTES), \
+                patch("audio.session.negotiate_format", return_value=stream_format), \
+                patch("audio.session._exchange_frames") as exchange:
+            self.audio.play_preview(ROUTES, CLIP, stop)
+            self.audio._play_confirmed(ROUTES, CLIP, stop)
+
+        private, public = [call.args[2] for call in exchange.call_args_list]
+        speech = CLIP.for_playback(48000, 2)
+        tail = round(0.25 * stream_format.sample_rate)
+        for frames, seconds in ((private, 0.35), (public, 0)):
+            lead_in = round(seconds * stream_format.sample_rate)
+            self.assertEqual(len(frames), lead_in + len(speech) + tail)
+            np.testing.assert_array_equal(frames[:lead_in], 0)
+            np.testing.assert_array_equal(frames[lead_in:lead_in + len(speech)], speech)
+            np.testing.assert_array_equal(frames[-tail:], 0)
+
     def test_unusable_private_format_blocks_public_output_even_if_device_still_listed(self):
         with patch.object(self.audio, "output_routes", return_value=ROUTES), \
                 patch("audio.session.negotiate_format", side_effect=AudioFormatError("AirPods unavailable.")), \
