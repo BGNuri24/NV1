@@ -1,5 +1,6 @@
 """Dashboard commands executed on the main thread of a separate process."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass
 from math import isfinite, log10
@@ -59,9 +60,7 @@ def _local(settings: OfflineSettings) -> tuple:
         transcriber = LocalWhisperTranscriber(settings)
         reconstructor = LocalLlamaReconstructor(settings)
         synthesizer = WindowsSapiSynthesizer(settings.voice)
-        # Load both models before the first turn so the first preview is not delayed by setup.
-        transcriber._load()
-        reconstructor.warm_up()
+        # The microphone can open before the models are needed for the first utterance.
         _local_providers[settings] = transcriber, reconstructor, synthesizer
     return _local_providers[settings]
 
@@ -146,12 +145,24 @@ def _decide(workflow, controls, decisions, stop) -> None:
                 controls.disarm()
 
 
+def _calibrate_motion(motion, stop, notify) -> GestureControls | None:
+    try:
+        tracker = calibrate(motion, stop=stop, notice=notify,
+                            prompt="Look straight ahead and hold your head still for one second.")
+    except CameraError as exc:
+        motion.collect(False)
+        if not stop.is_set():
+            notify(f"{exc} Use the Confirm and Reject buttons.")
+        return None
+    controls = GestureControls(motion, tracker, notice=notify)
+    controls.disarm()
+    return controls
+
+
 def _session(options: SessionOptions, manual: bool, decisions, events, stop, neutral: Pose | None) -> None:
     def notify(message: str) -> None:
         events.put(("notice", message))
 
-    if options.offline:
-        notify("Loading the local speech models…")
     transcriber, reconstructor, synthesizer = _providers(options)
     detector = None
     if not manual:
@@ -195,16 +206,17 @@ def _session(options: SessionOptions, manual: bool, decisions, events, stop, neu
 
     with ExitStack() as stack:
         controls = None
+        calibration = None
         if options.motion is not None and not stop.is_set():
             try:
                 motion = stack.enter_context(AirPodsMotion(options.motion))
-                tracker = calibrate(motion, stop=stop, notice=notify,
-                                    prompt="Look straight ahead and hold your head still for one second.")
-                controls = GestureControls(motion, tracker, notice=notify)
-                controls.disarm()
             except CameraError as exc:
-                stack.close()
                 notify(f"{exc} Use the Confirm and Reject buttons.")
+            else:
+                pool = stack.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="motion-calibration"))
+                calibration_stop = Event()
+                stack.callback(calibration_stop.set)
+                calibration = pool.submit(_calibrate_motion, motion, calibration_stop, notify)
         elif options.gestures is not None and not stop.is_set():
             try:
                 camera = stack.enter_context(LocalCamera(options.gestures))
@@ -225,6 +237,11 @@ def _session(options: SessionOptions, manual: bool, decisions, events, stop, neu
                     workflow.start(options.manual_seconds, stop)
                 else:
                     workflow.start_listening(detector, options.listening, stop)
+                if calibration is not None and calibration.done():
+                    controls = calibration.result()
+                    calibration = None
+                    if options.offline and controls is not None:
+                        events.put(("mode", MOTION_LABEL))
                 _decide(workflow, controls, decisions, stop)
                 view = workflow.view()
                 events.put(("view", view))

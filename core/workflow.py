@@ -64,6 +64,7 @@ class WorkflowView:
     confirmation: Confirmation | None = None
     processing_seconds: float | None = None
     stage_seconds: tuple[tuple[str, float], ...] = ()
+    ranked_options: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +111,7 @@ class CommunicationWorkflow:
         self._transcript = ""
         self._candidate = ""
         self._alternatives: tuple[str, ...] = ()
+        self._ranked_options: tuple[str, ...] = ()
         self._processing_started: float | None = None
         self._processing_seconds: float | None = None
         self._stage_seconds: dict[str, float] = {}
@@ -141,7 +143,7 @@ class CommunicationWorkflow:
             return WorkflowView(
                 self._state, self._message, self._transcript, self._candidate, self._alternatives,
                 preview.confirmation if preview is not None else None, self._processing_seconds,
-                tuple(self._stage_seconds.items()),
+                tuple(self._stage_seconds.items()), self._ranked_options,
             )
 
     def start(self, seconds: float, stop: Event | None = None) -> bool:
@@ -174,6 +176,7 @@ class CommunicationWorkflow:
             self._transcript = ""
             self._candidate = ""
             self._alternatives = ()
+            self._ranked_options = ()
             self._processing_seconds = None
             self._processing_started = None
             self._stage_seconds.clear()
@@ -329,6 +332,8 @@ class CommunicationWorkflow:
                 self._finish_locked(State.CLARIFICATION_REQUIRED, result.clarification_question or "Please try again.")
                 return
             attempt.remaining.extend(result.suggestions)
+            if self._expose_details:
+                self._ranked_options = tuple(item.proposed_sentence for item in result.suggestions)
             attempt.question = result.clarification_question
             if self._personalization is not None:
                 attempt.transcript = (transcript.text, transcript.language)

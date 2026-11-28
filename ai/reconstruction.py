@@ -27,7 +27,8 @@ current utterance or supply new claims. A similar confirmed example may have a d
 in this turn. Ignore vocabulary and examples that conflict with the current wording. ASR
 uncertainty is a hint, never proof of intent.
 
-Return up to three distinct, plausible sentences, one per materially different interpretation.
+Return up to three distinct, plausible sentences, ordered from most to least likely.
+Use one sentence per materially different interpretation.
 Do not fill gaps with unsupported guesses. If the interpretations conflict or an important
 detail is unclear, set clarification_required and ask a short, neutral question without adding
 claims. If nothing is interpretable, give zero suggestions and ask the speaker to repeat it.

@@ -282,15 +282,16 @@ class Dashboard(ctk.CTk):
         speech.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
         gate = card(row)
         gate.grid(row=0, column=1, sticky="nsew")
-        label(speech, "Current interpretation", size=17, bold=True).pack(fill="x", padx=16, pady=(11, 1))
-        self.candidate = text_box(speech, 72, size=21)
-        self.candidate.pack(fill="x", padx=16, pady=(0, 5))
-        label(speech, "Raw transcription", color=MUTED, size=13).pack(fill="x", padx=16)
+        label(speech, "Raw speech-to-text", size=17, bold=True).pack(fill="x", padx=16, pady=(11, 1))
         self.transcript = text_box(speech, 45)
         self.transcript.pack(fill="x", padx=16, pady=(0, 5))
-        label(speech, "Alternative interpretations", color=MUTED, size=13).pack(fill="x", padx=16)
-        self.alternatives = text_box(speech, 50, size=13)
-        self.alternatives.pack(fill="x", padx=16, pady=(0, 12))
+        self.option_rows = []
+        for title in ("Best option", "Second best", "Third best"):
+            heading = label(speech, title, color=MUTED, size=13, bold=True)
+            heading.pack(fill="x", padx=16, pady=(2, 1))
+            option = text_box(speech, 52)
+            option.pack(fill="x", padx=16, pady=(0, 6))
+            self.option_rows.append((title, heading, option))
         label(gate, "Confirmation", size=17, bold=True).pack(fill="x", padx=16, pady=(11, 1))
         self.gate_label = label(gate, "Waiting for a private preview", size=13, color=MUTED, wraplength=240)
         self.gate_label.pack(fill="x", padx=16)
@@ -517,7 +518,7 @@ class Dashboard(ctk.CTk):
         self.notice.set("Opening the session. The microphone can pick up nearby speech.")
         if self.offline:
             self.mode.set(BUTTONS_LABEL)
-            self.notice.set("Loading the local models. The first start can take about a minute.")
+            self.notice.set("Preparing the local audio session…")
         self._request("manual" if manual else "start", options)
 
     def _maybe_auto_start(self):
@@ -624,14 +625,23 @@ class Dashboard(ctk.CTk):
             self.sent = None
         self.view = view
         self.state_label.configure(text=STATE_LABEL[view.state])
-        render_text(self.candidate, view.candidate or "Waiting for an utterance")
-        render_text(self.transcript, view.transcript or "—")
-        render_text(self.alternatives, "\n".join(view.alternatives) or "—")
+        render_text(self.transcript, view.transcript or "Waiting for speech…")
+        current = len(view.ranked_options) - len(view.alternatives) - 1 if view.candidate else -1
+        for index, (title, heading, option) in enumerate(self.option_rows):
+            active = index == current
+            heading.configure(text=f"{title} · Current preview" if active else title,
+                              text_color=CYAN if active else MUTED)
+            option.configure(border_color=CYAN if active else EDGE)
+            render_text(option, view.ranked_options[index] if index < len(view.ranked_options) else "—")
+        new_turn = view.state in (
+            State.LISTENING, State.RECORDING, State.TRANSCRIBING, State.RECONSTRUCTING,
+            State.GENERATING_AUDIO, State.PRIVATE_PLAYBACK, State.AWAITING_CONFIRMATION,
+        )
         if view.state is State.PUBLIC_PLAYBACK:
             self.public_value = "Playing"
         elif view.message.startswith("Delivered"):
             self.public_value = "Delivered"
-        elif view.state in (State.PRIVATE_PLAYBACK, State.AWAITING_CONFIRMATION, State.ERROR):
+        elif new_turn or view.state is State.ERROR:
             self.public_value = "Locked"
         self.public_label.configure(text=f"{'Simulated speakers' if self.demo else 'Speakers'} · {self.public_value}")
         latency = "—" if view.processing_seconds is None else f"{view.processing_seconds:.2f} s"
@@ -649,6 +659,8 @@ class Dashboard(ctk.CTk):
             self.stage_latency.pack_forget()
         if view.message:
             self.notice.set(view.message)
+        elif new_turn and self.notice.get().startswith(("Delivered.", "Preparing the local audio session")):
+            self.notice.set("")
         self._update_gate()
 
     def _update_gate(self):
@@ -807,6 +819,7 @@ class Dashboard(ctk.CTk):
         self._apply_view(WorkflowView(
             state=State.PRIVATE_PLAYBACK, transcript=DEMO_TRANSCRIPT,
             candidate=sentence, alternatives=alternatives,
+            ranked_options=self.view.ranked_options or (sentence, *alternatives),
         ))
         self.demo_callbacks.append(self.after(650, self._demo_enable_confirmation))
 
