@@ -452,6 +452,40 @@ Real localhost UDP packets drove nod → confirm and shake → reject, ignored m
 - Verified on Windows that the actual AirPods endpoint resolves to the same device as single-pair discovery and that the Realtek endpoint is refused as an AirPods identity. Regression tests cover selection after calibration, a different pair, and restarting the reader without retaining old samples.
 - All 195 Windows tests passed. The updated dashboard reopened on Devices. A fresh physical Communication turn remains to be verified.
 
+### Batched AirPods firmware motion during Communication
+
+- Real hardware emitted several orientations in one accessory packet, including the 657-byte, ten-record format. The old single-record decoder accepted zero samples during a Realtek-capture and silent-preview check. Batch timestamps advanced by about 19.93 ms per sample.
+- NV1 now decodes the batches and reads fresh samples in timestamp order. The first steady resting pose after a preview establishes that preview's reference. A dropout clears partial gestures, and confirmation still requires two deliberate opposite movements and a return to rest.
+- The corrected decoder accepted 230 usable motion samples in five seconds on the paired AirPods. The conversation regression passed with grouped samples, different resting positions for each preview, and an interrupted nod. The first preview stayed private, and only the second preview was delivered after a fresh nod.
+- All 203 Windows tests passed. The updated dashboard reopened on Devices. Physical gestures during a speaking turn still require the wearer.
+
+### Smaller AirPods gestures
+
+- The guided calibration measures comfortable pitch and yaw range and uses it to set the motion threshold, with a minimum threshold to filter ordinary fidgeting. The same thresholds apply in the test and during conversation.
+- Two small chin dips with a return after each can confirm; a gentle side-to-side shake skips. Stable resting position, recent continuous motion and a complete gesture still apply to the exact preview.
+- The Windows app reopened on Devices. The conversation regression confirmed the second preview with two 8-degree chin dips after a 9-degree side-to-side shake skipped the first. A single tilt and return alone cannot confirm. The wearer's comfort and recognition with physical gestures remain to be checked.
+- All 203 Windows tests passed.
+
+### Calibration by demonstrating natural gestures
+
+- Replaced the held calibration poses with three automatic steps. The wearer rests briefly, gives two comfortable nods, and gives one side-to-side shake. A missed demonstration retries the same step.
+- NV1 learns the direction and range of the movements. Both examples must pass the Communication detector with the learned calibration before the motion mode is enabled. The wizard discards the captured orientations when it finishes and keeps only the calibrated reference and thresholds in memory.
+- The calibration flow test verified a retry after an incomplete nod and a successful capture of a 9-degree double nod and 10-degree shake. The Windows UI test covers continuing directly to listening once calibration succeeds.
+- All 202 Windows tests passed. A live AirPods check automatically captured the resting position and advanced to **Nod twice**. The updated app reopened on Devices. The full physical demonstration remains to be verified by the wearer.
+
+### Continuous AirPods calibration
+
+- **Calibrate AirPods** now gives two prompts. Repeat comfortable nods, then repeat comfortable shakes. Both steps use a rolling motion window and advance automatically after several consistent reversals. The calibration takes an automatic reference from the arriving stream and asks for no still pose.
+- The estimator checks sample continuity and measures the dominant movement direction and typical range. It requires separate nod and shake axes. Communication still requires a fresh gesture for the exact preview, with a shorter resting-position check.
+- All 204 Windows tests passed. The live AirPods check went directly to **Keep nodding**, and the updated dashboard reopened on Devices. The wearer still needs to complete both physical steps.
+
+### Natural AirPods decisions in Communication
+
+- A single smooth nod can confirm the current private preview. The detector accepts either learned direction and different nod speeds. It rejects a held tilt, mixed movement, and interrupted tracking before confirming.
+- A gentle shake can start on either side and needs only a clear reversal. Its two sides can be uneven. Skipping starts the next private preview without requiring an exact return angle.
+- Tests cover faster and slower nods, unequal side-to-side movements, and a full conversation turn with a tracking gap followed by a held glance, a shake, and one nod. The camera and external-bridge trackers keep their own existing gesture behavior.
+- All 206 Windows tests passed on the final run, including a single smooth nod with a simulated 350 ms Bluetooth delay. NV1 reopened on Devices. The wearer's physical test of the relaxed gestures is pending.
+
 ### Delayed AirPods gestures during speech review
 
 - **Report:** after calibration passed, neither a nod nor a shake decided a real speech-review preview.

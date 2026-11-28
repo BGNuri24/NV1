@@ -176,7 +176,7 @@ class AudioMeter(Canvas):
 
 
 class MotionGuide(ctk.CTkToplevel):
-    def __init__(self, parent, capture, close):
+    def __init__(self, parent, close):
         super().__init__(parent, fg_color=CARD)
         self.title("AirPods calibration")
         self.transient(parent)
@@ -185,7 +185,6 @@ class MotionGuide(ctk.CTkToplevel):
         self.protocol("WM_DELETE_WINDOW", close)
         self.bind("<Escape>", lambda _: close())
         self.bind("<Return>", lambda _: self.primary.invoke() if self.primary.winfo_manager() else None)
-        self.capture = capture
         self.step = label(self, size=15, bold=True, color=ACCENT)
         self.step.pack(fill="x", padx=26, pady=(22, 4))
         self.progress = ctk.CTkProgressBar(self, height=7, fg_color=EDGE, progress_color=ACCENT)
@@ -213,16 +212,13 @@ class MotionGuide(ctk.CTkToplevel):
         self.primary.focus_set()
 
     def show(self, step: MotionStep):
-        self.step.configure(text=f"Step {step.number} of 5" if step.number else "AirPods calibration")
-        self.progress.set(step.number / 5)
+        self.step.configure(text=f"Step {step.number} of 2" if step.number else "AirPods calibration")
+        self.progress.set(step.number / 2)
         self.heading.configure(text=step.title)
         self.instruction.configure(text=step.instruction)
         self.detail.configure(text=step.detail)
         self.secondary.configure(text="Cancel")
-        if step.capture is None:
-            self._action()
-        else:
-            self._action("Capture pose", lambda: self.capture(step.capture))
+        self._action()
 
     def finish(self, title, message, action="", command=None):
         self.heading.configure(text=title)
@@ -494,8 +490,8 @@ class Dashboard(ctk.CTk):
         actions.pack(fill="x", padx=16, pady=12)
         checks = [("Refresh audio", lambda: self._request("devices", self.offline), 146)]
         if self.offline:
-            checks.extend((("Test AirPods motion", self._test_airpods_motion, 188),
-                           ("Recalibrate AirPods", lambda: self._test_airpods_motion(recalibrate=True), 176)))
+            checks.extend((("Calibrate AirPods", lambda: self._test_airpods_motion(recalibrate=True), 176),
+                           ("Test gestures", self._test_airpods_motion, 145)))
         else:
             checks.extend((("Scan cameras", lambda: self._request("cameras"), 146), ("Calibrate", self._calibrate, 146)))
         for title, action, width in checks:
@@ -503,7 +499,7 @@ class Dashboard(ctk.CTk):
             control.pack(side="left", padx=(0, 7))
             self.audio_controls.append(control)
         if self.offline:
-            self.motion_status = StringVar(value="Wear both AirPods, then click Test AirPods motion.")
+            self.motion_status = StringVar(value="Wear both AirPods, then click Calibrate AirPods.")
             label(routes, textvariable=self.motion_status, size=13, color=MUTED,
                   wraplength=600).pack(fill="x", padx=16, pady=(0, 10))
         tones = ctk.CTkFrame(routes, fg_color="transparent")
@@ -746,16 +742,11 @@ class Dashboard(ctk.CTk):
             self.motion_status.set(str(exc))
             return
         if self.motion_guide is None:
-            self.motion_guide = MotionGuide(self, self._capture_motion_pose, self._close_motion_guide)
+            self.motion_guide = MotionGuide(self, self._close_motion_guide)
         self.motion_ready = False
         self.motion_guide.show(MotionStep(0, "Connecting to AirPods", "Wear both AirPods and keep them connected."))
         self.motion_status.set("Checking the AirPods connection…")
         self._request("motion_setup", (settings, self._selection(self.private), recalibrate))
-
-    def _capture_motion_pose(self, token):
-        if self.busy == "motion_setup" and not self.stop_event.is_set():
-            self.motion_guide.wait("Hold still. Saving this pose…")
-            self.decisions.put(("capture_motion_pose", token))
 
     def _close_motion_guide(self):
         if self.busy == "motion_setup":
@@ -1142,8 +1133,8 @@ class Dashboard(ctk.CTk):
                         self.motion_guide.finish("Calibration cancelled", "You can try again when you’re ready.",
                                                  "Try again", self._test_airpods_motion)
                     elif self.motion_ready:
-                        self.motion_status.set("AirPods gestures ready. Nod to confirm or shake to skip a preview.")
-                        self.motion_guide.finish("AirPods gestures ready", "Nod to confirm a preview. Shake to skip it.",
+                        self.motion_status.set("AirPods gestures ready. Nod to speak or shake gently to skip.")
+                        self.motion_guide.finish("AirPods gestures ready", "Nod to speak. Shake gently to skip.",
                                                  "Start listening", self._start_after_motion_test)
                     else:
                         self.motion_guide.finish("Let’s try again", self.motion_status.get(),

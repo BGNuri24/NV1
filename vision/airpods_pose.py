@@ -6,7 +6,7 @@ from struct import unpack_from
 
 import numpy as np
 
-from vision.gestures import Pose
+from vision.gestures import MAX_GAP, Pose
 
 
 SENSOR_HEADER = bytes.fromhex("04 00 04 00 17 00 00 00 10 00")
@@ -94,34 +94,70 @@ def stable_orientation(samples: list[np.ndarray]) -> np.ndarray:
 class WearerAxes:
     neutral: np.ndarray
     axes: np.ndarray
-
-    @staticmethod
-    def chin_direction(neutral: np.ndarray, lowered_chin: np.ndarray) -> np.ndarray:
-        pitch = _rotation(neutral, lowered_chin)
-        size = float(np.linalg.norm(pitch))
-        if size < 8.0:
-            raise ValueError("Tilt your chin a little farther down and try again.")
-        if size > 65.0:
-            raise ValueError("Use a smaller tilt and try again.")
-        return pitch / size
+    pitch_range: float = 16.0
+    yaw_range: float = 18.0
 
     @classmethod
     def calibrate(cls, neutral: np.ndarray, lowered_chin: np.ndarray, turned_left: np.ndarray):
-        pitch = cls.chin_direction(neutral, lowered_chin)
-        yaw = _rotation(neutral, turned_left)
+        return cls.from_directions(neutral, _rotation(neutral, lowered_chin), _rotation(neutral, turned_left))
+
+    @classmethod
+    def from_directions(cls, neutral: np.ndarray, pitch: np.ndarray, yaw: np.ndarray):
+        pitch_size = float(np.linalg.norm(pitch))
+        if not 6.0 <= pitch_size <= 65.0:
+            raise ValueError("Try two comfortable nods with a slightly clearer chin dip.")
+        pitch = pitch / pitch_size
         yaw_size = float(np.linalg.norm(yaw))
-        if yaw_size < 8.0:
+        if yaw_size < 7.0:
             raise ValueError("Turn your head a little farther left and try again.")
         if yaw_size > 65.0:
             raise ValueError("Use a smaller turn and try again.")
-        yaw /= yaw_size
+        yaw = yaw / yaw_size
         overlap = float(pitch @ yaw)
         if abs(overlap) > 0.5:
             raise ValueError("Lift your chin back to normal and turn only to the left. Use separate motions.")
         yaw -= overlap * pitch
         yaw /= np.linalg.norm(yaw)
-        return cls(neutral, np.stack((pitch, yaw, np.cross(pitch, yaw))))
+        return cls(neutral, np.stack((pitch, yaw, np.cross(pitch, yaw))), pitch_size, yaw_size)
 
     def pose(self, quaternion: np.ndarray) -> Pose:
         pitch, yaw, roll = self.axes @ _rotation(self.neutral, quaternion)
         return Pose(float(pitch), float(yaw), float(roll))
+
+
+def repeated_direction(
+    neutral: np.ndarray, samples: list[OrientationSample], *, side_to_side: bool,
+) -> np.ndarray | None:
+    """Estimate the axis and typical range from several continuous, intentional excursions."""
+    valid = [sample for sample in samples if sample.quaternion is not None]
+    for index in range(len(valid) - 1, 0, -1):
+        if valid[index].timestamp_ns - valid[index - 1].timestamp_ns > MAX_GAP * 1e9:
+            valid = valid[index:]
+            break
+    if len(valid) < 25 or valid[-1].timestamp_ns - valid[0].timestamp_ns < 750_000_000:
+        return None
+    vectors = np.array([_rotation(neutral, sample.quaternion) for sample in valid])
+    centered = vectors - np.mean(vectors, axis=0)
+    _, spreads, directions = np.linalg.svd(centered, full_matrices=False)
+    if spreads[0] ** 2 < 0.90 * float(spreads @ spreads):
+        return None
+    axis = directions[0]
+    projected = vectors @ axis
+    low, high = np.percentile(projected, (8, 92))
+    span = high - low
+    amplitude = span / 2 if side_to_side else span
+    if not (7.0 if side_to_side else 6.0) <= amplitude <= 65.0:
+        return None
+
+    low_band, high_band = low + span * 0.22, high - span * 0.22
+    previous, pending, since, reversals = 0, 0, 0, 0
+    for sample, angle in zip(valid, projected):
+        side = -1 if angle <= low_band else 1 if angle >= high_band else 0
+        if side != pending:
+            pending, since = side, sample.timestamp_ns
+        if side and side != previous and sample.timestamp_ns - since >= 40_000_000:
+            reversals += previous != 0
+            previous = side
+    if reversals < 5:
+        return None
+    return amplitude * (axis if abs(high) >= abs(low) else -axis)

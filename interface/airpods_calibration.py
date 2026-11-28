@@ -1,15 +1,13 @@
 """Guide the wearer through an in-app WPods calibration."""
 
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, replace
-from queue import Empty
+from dataclasses import dataclass
 from threading import Event, Thread
 from time import monotonic
-from uuid import UUID, uuid4
 
-from vision.airpods_bridge import motion_pipe, read_frames, read_pose, stream_motion
+from vision.airpods_bridge import motion_pipe, read_frames, stream_motion
 from vision.airpods_motion import CalibratedAirPodsMotion
-from vision.airpods_pose import WearerAxes
+from vision.airpods_pose import WearerAxes, motion_samples, repeated_direction
 
 
 @dataclass(frozen=True, slots=True)
@@ -18,43 +16,49 @@ class MotionStep:
     title: str
     instruction: str
     detail: str = ""
-    capture: UUID | None = None
+
+_NOD = MotionStep(1, "Keep nodding", "Nod yes several times at a comfortable pace.",
+                  "Keep moving until this step changes.")
+_SHAKE = MotionStep(2, "Keep shaking", "Shake your head no several times at a comfortable pace.",
+                    "Keep moving until calibration is complete.")
 
 
-_CENTER = MotionStep(1, "Straight ahead", "Look straight ahead, then click Capture pose.")
-_DOWN = MotionStep(2, "Chin down", "Tilt your head down a little, then click Capture pose.")
-_LEFT = MotionStep(3, "Turn left", "Lift your chin back to normal. Turn left a little, then click Capture pose.")
+def _read_samples(pipe, stop, until, samples, *, check=None):
+    while monotonic() < until:
+        if stop.is_set():
+            raise InterruptedError("Calibration cancelled.")
+        for frame in read_frames(pipe, min(until, monotonic() + 0.12)):
+            for sample in motion_samples(frame):
+                if not samples or sample.timestamp_ns > samples[-1].timestamp_ns:
+                    samples.append(sample)
+        if check is not None and (result := check(samples)) is not None:
+            return result
+    return None
 
 
-def _capture(pipe, step, decisions, stop, events, *, accept=None):
-    detail = ""
-    while not stop.is_set():
-        request = uuid4()
-        events.put(("motion_step", replace(step, detail=detail, capture=request)))
-        deadline = monotonic() + 60.0
-        while not stop.is_set() and monotonic() < deadline:
+def _demonstrate(pipe, stop, events, step, check):
+    events.put(("motion_step", step))
+
+    def recognize(samples):
+        if not samples:
+            return None
+        newest = samples[-1].timestamp_ns
+        samples[:] = [sample for sample in samples if newest - sample.timestamp_ns <= 5_000_000_000]
+        # Check the shorter tail first so a change of direction between steps clears quickly.
+        recent = [sample for sample in samples if newest - sample.timestamp_ns <= 2_500_000_000]
+        for window in (recent, samples):
             try:
-                message = decisions.get_nowait()
-            except Empty:
-                message = None
-            if message == ("capture_motion_pose", request):
-                break
-            for _ in read_frames(pipe, monotonic() + 0.1):
-                pass
-        else:
-            if stop.is_set():
-                raise InterruptedError("Motion test cancelled.")
-            raise RuntimeError("This pose timed out. Click Try again to restart calibration.")
-        events.put(("motion_step", replace(step, instruction="Hold still. Saving this pose…")))
-        orientation, error = read_pose(pipe, stop.is_set)
-        if orientation is None:
-            detail = error
-        else:
-            try:
-                return orientation if accept is None else accept(orientation)
-            except ValueError as exc:
-                detail = str(exc)
-    raise InterruptedError("Motion test cancelled.")
+                learned = check(window)
+            except ValueError:
+                continue
+            if learned is not None:
+                return learned
+        return None
+
+    result = _read_samples(pipe, stop, monotonic() + 25.0, [], check=recognize)
+    if result is None:
+        raise RuntimeError(f"{step.title} timed out. Try a clear, comfortable movement and keep repeating it.")
+    return result
 
 
 def _forward_motion(address, pipe, connection, axes, finished, source, events):
@@ -100,7 +104,7 @@ class CalibratedMotionBridge:
         self.address = address
         self.axes = axes
         self.events = events
-        self.source = CalibratedAirPodsMotion(settings)
+        self.source = CalibratedAirPodsMotion(settings, pitch_range=axes.pitch_range, yaw_range=axes.yaw_range)
         self.source.collect(False)
         self.finished = Event()
         self.reader = None
@@ -127,19 +131,25 @@ class CalibratedMotionBridge:
 
 
 @contextmanager
-def guided_motion(settings, address, decisions, stop, events):
+def guided_motion(settings, address, stop, events):
     """Keep the calibrated stream alive while the dashboard owns this context."""
     with ExitStack() as setup:
         pipe = setup.enter_context(motion_pipe(address, cancelled=stop.is_set))
-        neutral = _capture(pipe, _CENTER, decisions, stop, events)
+        neutral = _read_samples(
+            pipe, stop, monotonic() + 5.0, [],
+            check=lambda samples: next((sample.quaternion for sample in samples if sample.quaternion is not None), None),
+        )
+        if neutral is None:
+            raise RuntimeError("No motion from the AirPods. Wear both earbuds and try again.")
 
-        def check_tilt(orientation):
-            WearerAxes.chin_direction(neutral, orientation)
-            return orientation
+        pitch = _demonstrate(pipe, stop, events, _NOD,
+                             lambda samples: repeated_direction(neutral, samples, side_to_side=False))
 
-        lowered = _capture(pipe, _DOWN, decisions, stop, events, accept=check_tilt)
-        axes = _capture(pipe, _LEFT, decisions, stop, events,
-                        accept=lambda orientation: WearerAxes.calibrate(neutral, lowered, orientation))
+        def learn_shake(samples):
+            yaw = repeated_direction(neutral, samples, side_to_side=True)
+            return WearerAxes.from_directions(neutral, pitch, yaw) if yaw is not None else None
+
+        axes = _demonstrate(pipe, stop, events, _SHAKE, learn_shake)
         if stop.is_set():
             raise InterruptedError("Motion test cancelled.")
         bridge = CalibratedMotionBridge(address, axes, settings, events)
