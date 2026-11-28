@@ -7,6 +7,7 @@ import struct
 import unittest
 from contextlib import nullcontext
 from dataclasses import dataclass
+from math import pi, sin
 from pathlib import Path
 from queue import Empty, Queue
 from tempfile import TemporaryDirectory
@@ -200,6 +201,84 @@ def _packet(pitch=0.0, yaw=0.0, roll=0.0):
 
 
 class AirPodsMotionDiagnosticTests(unittest.TestCase):
+    def test_glance_check_requires_hold_and_return_without_a_decision(self):
+        from interface.airpods_calibration import MotionCalibrationRejected
+        from interface.dashboard_runtime import _check_ordinary_motion
+        from vision.gestures import Phase
+
+        rest, down = Pose(2, -1, 0), Pose(13, -1, 0)
+        for case in ("held glance", "only rest", "unwanted decision"):
+            with self.subTest(case=case):
+                now = 100.0
+                stop = Mock()
+                stop.is_set.return_value = False
+                controls = Mock(failed=False, tracker=Mock(phase=Phase.READY, resting_pose=rest, pitch_threshold=8))
+                steps, notices = [], []
+
+                def tick(_period):
+                    nonlocal now
+                    now += 0.05 if case != "only rest" else 4
+
+                def poll():
+                    pose = down if case != "only rest" and 100.2 <= now < 101.15 else rest
+                    controls.last_pose = (now, pose)
+                    if case == "unwanted decision" and now >= 100.6:
+                        return Mock(decision=Decision.CONFIRM)
+                    return None
+
+                stop.wait.side_effect = tick
+                controls.poll.side_effect = poll
+                with patch("interface.dashboard_runtime.monotonic", side_effect=lambda: now):
+                    if case == "unwanted decision":
+                        with self.assertRaisesRegex(MotionCalibrationRejected, "held glance"):
+                            _check_ordinary_motion(controls, stop, notices.append, steps.append)
+                        controls.disarm.assert_called_once()
+                        continue
+                    result = _check_ordinary_motion(controls, stop, notices.append, steps.append)
+                self.assertEqual(result, case == "held glance")
+                controls.disarm.assert_called_once()
+                if result:
+                    self.assertEqual([step.cue for step in steps],
+                                     ["LOOK DOWN", "KEEP LOOKING DOWN", "LOOK BACK UP"])
+                else:
+                    self.assertTrue(notices)
+
+    def test_thorough_check_advances_after_one_matching_nod_and_one_matching_shake(self):
+        from interface.dashboard_runtime import _test_airpods_motion
+        from vision.gestures import Gesture, Phase
+
+        stop = Event()
+        tracker = Mock(phase=Phase.READY, axis=Gesture.NOD, sign=1)
+        controls = Mock(failed=False, tracker=tracker)
+        controls.poll.side_effect = [
+            None, Mock(decision=Decision.REJECT), None,
+            Mock(decision=Decision.CONFIRM), Mock(decision=Decision.REJECT),
+        ]
+        steps = []
+        with patch("interface.dashboard_runtime.GestureControls", return_value=controls), \
+                patch("interface.dashboard_runtime._check_ordinary_motion", return_value=True):
+            self.assertTrue(_test_airpods_motion(MotionSettings(), stop, Mock(), source=Mock(),
+                                                show_step=steps.append, thorough=True))
+        self.assertEqual(controls.arm.call_count, 3)
+        self.assertTrue(all(step.total == 5 for step in steps))
+        self.assertEqual([step.number for step in steps], [4, 4, 5])
+        self.assertIn("different movement", steps[1].detail)
+        self.assertEqual(steps[-1].detail, "One shake to complete this step.")
+        self.assertTrue(all(step.cue == "MOVE NOW" for step in steps))
+
+    def test_thorough_check_fails_if_a_shake_could_speak(self):
+        from interface.airpods_calibration import MotionCalibrationRejected
+        from interface.dashboard_runtime import _test_airpods_motion
+        from vision.gestures import Gesture, Phase
+
+        tracker = Mock(phase=Phase.READY, axis=Gesture.NOD, sign=1)
+        controls = Mock(failed=False, tracker=tracker)
+        controls.poll.side_effect = [Mock(decision=Decision.CONFIRM)] * 2
+        with patch("interface.dashboard_runtime.GestureControls", return_value=controls), \
+                patch("interface.dashboard_runtime._check_ordinary_motion", return_value=True):
+            with self.assertRaisesRegex(MotionCalibrationRejected, "during the shake check"):
+                _test_airpods_motion(MotionSettings(), Event(), Mock(), source=Mock(), show_step=Mock(), thorough=True)
+
     def test_diagnostic_rearms_after_tracking_loss(self):
         from interface.dashboard_runtime import _test_airpods_motion
 
@@ -449,13 +528,16 @@ class OfflineSessionTests(unittest.TestCase):
         pitch_rest, yaw_rest = 14, -9
         batch = []
 
+        def sample(pitch, yaw):
+            batch.append(MotionSample(monotonic(), Pose(pitch_rest + pitch, yaw_rest + yaw, 4)))
+            if len(batch) == 8:
+                source.publish_batch(tuple(batch))
+                batch.clear()
+
         def hold(pitch=0, yaw=0, seconds=0.22):
             until = monotonic() + seconds
             while monotonic() < until:
-                batch.append(MotionSample(monotonic(), Pose(pitch_rest + pitch, yaw_rest + yaw, 4)))
-                if len(batch) == 8:
-                    source.publish_batch(tuple(batch))
-                    batch.clear()
+                sample(pitch, yaw)
                 sleep(0.02)
 
         def flush():
@@ -483,9 +565,11 @@ class OfflineSessionTests(unittest.TestCase):
             nonlocal pitch_rest, yaw_rest
             pitch_rest, yaw_rest = -12, 8
             hold(seconds=1.95)
-            for pitch in (3, 6, 8, 10, 8, 6, 3):
-                hold(pitch=pitch, seconds=0.06)
-            hold(seconds=0.4)
+            start = monotonic()
+            while (elapsed := monotonic() - start) < 0.60:
+                sample(12 * sin(pi * elapsed / 0.60), 0)
+                sleep(0.02)
+            hold(seconds=0.55)
             flush()
 
         played, markers = self.run_session(
@@ -694,19 +778,22 @@ class OfflineDashboardTests(unittest.TestCase):
         app.events.put(("finished", "devices"))
         poll()
         app._test_airpods_motion()
-        app.events.put(("motion_step", MotionStep(1, "Keep nodding", "Nod yes several times at a comfortable pace.")))
+        app.events.put(("motion_step", MotionStep(1, "Learn your nod", "Nod yes several times.",
+                                                total=5, cue="MOVE NOW")))
         poll()
         guide = app.motion_guide
-        self.assertEqual(guide.step.cget("text"), "Step 1 of 2")
+        self.assertEqual(guide.step.cget("text"), "Step 1 of 5")
+        self.assertEqual(guide.cue.cget("text"), "MOVE NOW")
         self.assertIn("Nod yes several times", guide.instruction.cget("text"))
         self.assertTrue(app.decisions.empty())
         self.assertEqual(guide.primary.winfo_manager(), "")
 
-        app.events.put(("motion_step", MotionStep(2, "Keep shaking", "Shake your head no several times.")))
+        app.events.put(("motion_step", MotionStep(5, "Check your shake", "Give a gentle shake.", "One shake to complete this step.",
+                                                total=5)))
         app.events.put(("airpods_motion_ready", None))
         app.events.put(("finished", "motion_setup"))
         poll()
-        self.assertEqual(guide.step.cget("text"), "Step 2 of 2")
+        self.assertEqual(guide.step.cget("text"), "Step 5 of 5")
         self.assertEqual(guide.heading.cget("text"), "AirPods gestures ready")
         self.assertEqual(guide.primary.cget("text"), "Start listening")
         app.mic.set("Microphone Array")
@@ -734,7 +821,7 @@ class OfflineDashboardTests(unittest.TestCase):
                 self.skipTest(f"Tk display unavailable: {exc}")
         self.addCleanup(app.destroy)
         requests = context.return_value.Queue.return_value
-        self.assertEqual(app.title(), "NV1 · offline test")
+        self.assertEqual(app.title(), "NV1")
         self.assertEqual(app.mode.get(), BUTTONS_LABEL)
         app._load_offline_voices(({"Heart · US English · Kokoro": "kokoro:af_heart"}, "kokoro:af_heart", 0.9))
         self.assertEqual(app.access["voice"].get(), "Heart · US English · Kokoro")

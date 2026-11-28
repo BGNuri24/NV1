@@ -74,9 +74,11 @@ class GestureControls:
         self.confirmation = confirmation
         self.after = monotonic()
         self.seen_face = False
+        self.last_pose = None
 
     def disarm(self) -> None:
         self.confirmation = None
+        self.last_pose = None
         self.tracker.reset()
         self.camera.collect(False)
 
@@ -112,6 +114,7 @@ class GestureControls:
                 pose = sample.pose
                 if pose is not None and self.tracker.accepts_pose(pose):
                     self.seen_face = True
+                    self.last_pose = (sample.at, pose)
                     gesture = self.tracker.update(sample.at, pose)
                     if gesture is not None:
                         self.trace.gestures += 1

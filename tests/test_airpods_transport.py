@@ -11,7 +11,7 @@ import numpy as np
 
 from config import AudioSettings, ListeningSettings, MotionSettings
 from core.workflow import Decision
-from interface.airpods_calibration import CalibratedMotionBridge, _forward_motion, guided_motion
+from interface.airpods_calibration import CalibratedMotionBridge, MotionCalibrationRejected, _forward_motion, guided_motion
 from interface.dashboard_runtime import SessionOptions, _gesture_step, worker
 from scripts import probe_airpods_motion as probe
 from vision import airpods_bridge as bridge
@@ -178,12 +178,13 @@ class InAppCalibrationTests(unittest.TestCase):
         source.fail.assert_not_called()
         self.assertEqual(closed, ["initial", address])
 
-    def test_two_step_calibration_learns_from_repetitions_without_a_pause(self):
+    def test_calibration_learns_the_gentler_range_from_consistent_repetitions(self):
         stop, events = Event(), Queue()
         neutral = np.array([0., 0., 0., 1.])
-        nod = [9 * (1 - cos(2 * pi * index / 27)) / 2 for index in range(108)]
-        shake = [10 * sin(2 * pi * index / 32) for index in range(128)]
-        captures = iter([(0, [0]), (0, nod), (1, shake)])
+        nod = [(1 - cos(2 * pi * index / 27)) / 2 for index in range(108)]
+        shake = [sin(2 * pi * index / 32) for index in range(128)]
+        captures = iter([(0, [16 * v for v in nod]), (0, [-9 * v for v in nod]),
+                         (1, [18 * v for v in shake]), (1, [10 * v for v in shake])])
 
         def samples(_pipe, _stop, _until, trace, *, check=None):
             axis, angles = next(captures)
@@ -198,11 +199,16 @@ class InAppCalibrationTests(unittest.TestCase):
             return None
 
         with patch("interface.airpods_calibration.motion_pipe", return_value=nullcontext()), \
+                patch("interface.airpods_calibration.read_pose", return_value=(neutral, None)), \
                 patch("interface.airpods_calibration._read_samples", side_effect=samples), \
                 patch("interface.airpods_calibration.CalibratedMotionBridge") as bridge_class:
             with guided_motion(MotionSettings(), 1234, stop, events) as calibrated:
                 self.assertIs(calibrated, bridge_class.return_value)
-        self.assertEqual([step.title for _, step in events.queue], ["Keep nodding", "Keep shaking"])
+        steps = [step for _, step in events.queue]
+        self.assertEqual(list(dict.fromkeys((step.number, step.cue) for step in steps)),
+                         [(0, "HOLD STILL"), (1, "MOVE NOW"), (1, "SMALLER MOVEMENTS"),
+                          (2, "MOVE NOW"), (2, "SMALLER MOVEMENTS")])
+        self.assertTrue(all(step.total == 5 for step in steps))
         axes = bridge_class.call_args.args[1]
         self.assertTrue(8.0 <= axes.pitch_range <= 9.0)
         self.assertTrue(9.0 <= axes.yaw_range <= 10.0)
@@ -270,7 +276,7 @@ class InAppCalibrationTests(unittest.TestCase):
             worker(requests, decisions, events, stop)
         guide.assert_called_once_with(settings, address, stop, events)
         self.assertEqual(lifetime, ["open", "close"])
-        retest.assert_called_once()
+        self.assertEqual([call.kwargs["thorough"] for call in retest.call_args_list], [True, False])
         self.assertEqual(motion.start.call_count, 2)
         self.assertEqual(session.call_args_list[0].args, (options, False, decisions, events, stop, None))
         self.assertEqual(session.call_args_list[0].kwargs, {"motion_source": motion.source})
@@ -280,3 +286,53 @@ class InAppCalibrationTests(unittest.TestCase):
         audio.assert_not_called()
         camera.assert_not_called()
         external.assert_not_called()
+
+    def test_learning_axes_does_not_enable_motion_if_the_live_check_fails(self):
+        requests, decisions, events, stop = Queue(), Queue(), Queue(), Event()
+        settings = MotionSettings()
+        route = "Headphones (AirPods Pro)"
+        options = SessionOptions(
+            AudioSettings("mic", route, "speakers"), ListeningSettings(), None, 20, 5, "Energy",
+            None, None, None, (False, False, False), False, offline=True, motion=settings,
+        )
+        motion = Mock(address=1234)
+        for request in (("motion_setup", (settings, route, True)), ("start", options),
+                        ("motion_setup", (settings, route, False)), ("start", options), ("quit", None)):
+            requests.put(request)
+        with patch("interface.dashboard_runtime.paired_airpods_address", return_value=1234), \
+                patch("interface.dashboard_runtime.guided_motion", return_value=nullcontext(motion)), \
+                patch("interface.dashboard_runtime._test_airpods_motion", side_effect=(False, True)) as verify, \
+                patch("interface.dashboard_runtime._session") as session:
+            worker(requests, decisions, events, stop)
+        self.assertEqual([call.kwargs["thorough"] for call in verify.call_args_list], [True, True])
+        self.assertIsNone(session.call_args_list[0].args[0].motion)
+        self.assertIs(session.call_args_list[1].kwargs["motion_source"], motion.source)
+        self.assertEqual(list(events.queue).count(("airpods_motion_ready", None)), 1)
+
+    def test_rejected_calibration_requires_fresh_teaching_on_retry(self):
+        requests, decisions, events, stop = Queue(), Queue(), Queue(), Event()
+        settings = MotionSettings()
+        address = 1234
+        for request in (("motion_setup", (settings, None, True)), ("motion_setup", (settings, None, False)),
+                        ("quit", None)):
+            requests.put(request)
+        closed, sources = [], []
+
+        @contextmanager
+        def guided(*_args):
+            bridge = Mock(address=address)
+            sources.append(bridge.source)
+            try:
+                yield bridge
+            finally:
+                closed.append(bridge.source)
+
+        with patch("interface.dashboard_runtime.paired_airpods_address", return_value=address), \
+                patch("interface.dashboard_runtime.guided_motion", side_effect=guided), \
+                patch("interface.dashboard_runtime._test_airpods_motion",
+                      side_effect=(MotionCalibrationRejected("Glance read as a decision."), True)) as verify:
+            worker(requests, decisions, events, stop)
+        self.assertEqual(len(sources), 2)
+        self.assertEqual(closed, sources)
+        self.assertEqual([call.kwargs["source"] for call in verify.call_args_list], sources)
+        self.assertEqual(list(events.queue).count(("airpods_motion_ready", None)), 1)
