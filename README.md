@@ -33,6 +33,30 @@ The launch check verifies local dependencies and model availability. Follow the 
 
 If the AirPods input fails the check, a tested Windows microphone with the AirPods kept as the private output is an option. Identify the microphone you actually use. If private routing, internet, or gesture recognition cannot be rehearsed, use the offline backup for that part.
 
+## Offline hands-free test mode
+
+Your real microphone, with every model running on this PC. The mode needs no API key and no internet after setup. Transcription uses Whisper `small.en` (English only) through faster-whisper. Interpretation uses Qwen2.5 1.5B Instruct through llama.cpp. The private preview voice is a built-in Windows SAPI voice. Setup downloads about 1.6 GB once and checks every file by SHA-256.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -Offline
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\launch.ps1 -Check -Offline
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\launch.ps1 -Offline
+```
+
+Put the three exact WASAPI names in `.env` (`SECOND_VOICE_INPUT_DEVICE`, `SECOND_VOICE_PRIVATE_DEVICE`, `SECOND_VOICE_PUBLIC_DEVICE`). **Listening then starts by itself when the window opens.** Otherwise select them in **Devices**, and listening starts as soon as all three are chosen. The first start loads both models, which takes up to a minute.
+
+Each turn works like this:
+
+1. Speak. Silero detects the start and end of speech, and the microphone closes before any processing.
+2. The app transcribes locally and suggests up to three sentences. Each must keep your names, numbers and negations and use at least half of your words. If nothing qualifies, your AirPods ask you to say it another way and listening resumes.
+3. Option 1 plays in the AirPods only. The decision window opens only after the preview finishes.
+4. A nod (or **Confirm**) plays that exact sentence once on the speakers, then listening resumes. A shake (or **Reject**) plays the next option privately. Rejecting every option brings a private request to rephrase, then listening resumes.
+5. A timeout plays nothing and listening resumes. A disconnected device plays nothing and pauses the session, with the error shown.
+
+**Decision source.** The Communication page states what decides. *Offline test · decide with an AirPods nod or shake* appears only while head motion is streaming. Otherwise it says *decide with the Confirm and Reject buttons*. Windows has no user-mode API for AirPods head motion. Gestures need a separate head-motion bridge that sends OpenTrack UDP to `127.0.0.1:4242`. The bridges available on 2026-11-28 use a third-party kernel driver, and none lists AirPods Pro 3 as tested. See [PROGRESS.md](PROGRESS.md#offline-hands-free-test-mode). Look straight ahead for one second when calibration starts. Losing motion during a preview disables gestures for that preview, and the buttons still work.
+
+**Data handling.** Recordings, transcripts, suggestions and motion samples stay in memory in the local processes. Nothing is uploaded and nothing is logged. A configured `OPENAI_API_KEY` is ignored in this mode.
+
 ## Offline demonstration
 
 If the full setup already ran, start the demo directly. On a machine being prepared only for the offline demo, install its dependencies while still online.
