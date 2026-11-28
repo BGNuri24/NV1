@@ -17,7 +17,7 @@ from core.workflow import CommunicationWorkflow, Confirmation, Decision, State
 from interface.gesture_controls import GestureControls, GestureDecision
 from interface.terminal import WindowsKeyboard, _read_choice, _run
 from vision.camera import CameraError, LocalCamera, Observation, orientation
-from vision.gestures import Calibration, Gesture, GestureTracker, Pose
+from vision.gestures import AirPodsGestureTracker, Calibration, Gesture, GestureTracker, Pose
 
 
 CENTER = Pose(0, 0, 0)
@@ -35,6 +35,12 @@ def detect(poses, sensitivity=1.0):
 
 
 class GestureTests(unittest.TestCase):
+    def test_airpods_resting_offset_and_single_tilt_cannot_confirm(self):
+        tracker = AirPodsGestureTracker(1.0)
+        rest = Pose(16, -9, 4)
+        trace = [rest] * 16 + [replace(rest, pitch=33)] * 8 + [rest] * 20
+        self.assertTrue(all(tracker.update(i * 0.04, pose) is None for i, pose in enumerate(trace)))
+
     def test_nod_and_shake_require_two_excursions_and_a_return(self):
         self.assertEqual(detect(movement("pitch")), [Gesture.NOD])
         self.assertEqual(detect(movement("yaw", -20)), [Gesture.SHAKE])

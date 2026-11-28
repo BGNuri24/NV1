@@ -9,6 +9,7 @@ stay in memory and are never logged.
 
 import socket
 import struct
+from collections import deque
 from dataclasses import dataclass
 from math import isfinite
 from threading import Event, Lock, Thread
@@ -93,17 +94,22 @@ class AirPodsMotion:
                     with self.lock:
                         self.failure = "The head-motion bridge connection closed."
                 return
-            pose = parse_packet(data)
-            at = monotonic()
-            with self.lock:
-                if self.collecting and pose is not None:
-                    self.latest = MotionSample(at, pose)
+            if (pose := parse_packet(data)) is not None:
+                self.publish(pose)
+
+    def publish(self, pose: Pose) -> None:
+        with self.lock:
+            if self.collecting:
+                self.latest = MotionSample(monotonic(), pose)
 
     def collect(self, enabled: bool) -> None:
         with self.lock:
             self.collecting = enabled
-            self.latest = None
+            self._discard_samples()
             self.waiting_since = monotonic() if enabled else None
+
+    def _discard_samples(self):
+        self.latest = None
 
     def read(self, after: float) -> MotionSample | None:
         """Return the latest sample received strictly after ``after``, or None if none is fresh."""
@@ -115,13 +121,63 @@ class AirPodsMotion:
         now = monotonic()
         if latest is None:
             if waiting_since is not None and now - waiting_since > FIRST_SAMPLE_SECONDS:
-                raise MotionError(
-                    "No head motion from the AirPods bridge. Start the bridge and check that it sends "
-                    f"OpenTrack UDP to 127.0.0.1:{self.settings.port}."
-                )
+                raise MotionError(self._missing_samples_message())
             return None
         if now - latest.at > STALL_SECONDS:
             raise MotionError("AirPods head motion stopped streaming.")
         if latest.at <= after or now - latest.at > MAX_GAP:
             return None
         return latest
+
+    def _missing_samples_message(self) -> str:
+        return ("No head motion from the AirPods bridge. Start the bridge and check that it sends "
+                f"OpenTrack UDP to 127.0.0.1:{self.settings.port}.")
+
+
+class CalibratedAirPodsMotion(AirPodsMotion):
+    """Receive poses directly from the dashboard's WPods reader."""
+
+    def __init__(self, settings: MotionSettings):
+        super().__init__(settings)
+        self.samples: deque[MotionSample] = deque(maxlen=32)
+
+    def _discard_samples(self):
+        super()._discard_samples()
+        self.samples.clear()
+
+    def publish(self, pose: Pose) -> None:
+        self.publish_batch((MotionSample(monotonic(), pose),))
+
+    def publish_batch(self, samples: tuple[MotionSample, ...]) -> None:
+        with self.lock:
+            if not self.collecting or self.waiting_since is None:
+                return
+            for sample in samples:
+                # Batches can straddle the start of a decision or overlap by a few ms.
+                if sample.at > self.waiting_since and (self.latest is None or sample.at > self.latest.at):
+                    self.latest = sample
+                    self.samples.append(sample)
+
+    def read(self, after: float) -> MotionSample | None:
+        with self.lock:
+            if self.failure:
+                raise MotionError(self.failure)
+            threshold = max(after, monotonic() - MAX_GAP)
+            while self.samples and self.samples[0].at <= threshold:
+                self.samples.popleft()
+            return self.samples.popleft() if self.samples else None
+
+    def fail(self, message: str) -> None:
+        with self.lock:
+            self.failure = message
+            self._discard_samples()
+
+    def interrupt(self) -> None:
+        with self.lock:
+            self._discard_samples()
+
+    def reset_stream(self) -> None:
+        with self.lock:
+            self.failure = ""
+            self._discard_samples()
+        self.stop.clear()

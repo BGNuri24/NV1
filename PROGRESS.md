@@ -395,3 +395,59 @@ Real localhost UDP packets drove nod → confirm and shake → reject, ignored m
 - **Accessibility → Speech voice** offers 28 local English Kokoro voices and the Windows voices available on the PC. **Preview voice in AirPods** follows the existing private route. The chosen voice and speed apply at the next session start, and **Memory → Save profile** can retain them. The initial default uses the configured offline voice or Windows default.
 - Installed the pinned Kokoro engine and checksum-verified assets. All 28 neural voices rendered audio in memory. Two Windows voices were discovered. A short Kokoro sentence took roughly seven to eight seconds on this CPU at six ONNX threads, so Windows voices remain available for faster feedback.
 - The offline launch check and all 177 automated tests passed. Tests cover the private sample route, the selected voice reaching the session, and sequential previews omitting spoken squeeze instructions. NV1 opened on Windows. Listening to the sample on the physical AirPods is still pending.
+
+### Camera-free AirPods motion diagnostic
+
+- **Devices → Test AirPods motion** calibrates the existing OpenTrack receiver and verifies both gestures with the normal detector. The test has no audio session and uses no camera. Successful detection selects **AirPods nod / shake** for the next session. The offline Devices page now exposes AirPods motion controls in place of the camera diagnostics.
+- Windows 11 25H2 build `26200.9711` enumerates an Apple AAP Server for the paired AirPods with product ID `0x2027`. Windows reports no attached driver on that service node. A read-only check found the WPods service absent. The WPods probe reports that dependency cleanly.
+- The experimental WPods probe checks the named-pipe server identity, opens the specified paired accessory channel, and counts Pro 3 sensor frames. No raw sensor data, Bluetooth address, or audio is logged by the probe. A live bridge still needs to read actual earbuds and produce calibrated orientation samples. The hardware test requires approval to let WPods take over the Bluetooth adapter. [WPods source](https://github.com/FPNDev/wpods) · [Auricle Pro 3 protocol observations](https://github.com/AlexAli29/auricle/blob/main/docs/PROTOCOL.md#correction-the-sensor-stream-is-not-under-our-control)
+- All 181 tests passed. A native Windows message-pipe simulation completed the probe handshake and returned a synthetic sensor frame. A separate loopback stream passed calibration and triggered both gestures through NV1's real detector. The updated dashboard opened on the user's desktop. The Pro 3 Bluetooth motion feed is still unverified on this PC.
+
+### WPods hardware test setup
+
+- After the user authorized the adapter test, installed WPods `0.4.4` from the official release and verified the published installer SHA-256. Setup exited successfully and registered `WPodsService` with automatic start. Auto-updates are off for this test. [WPods release](https://github.com/FPNDev/wpods/releases/tag/v0.4.4)
+- Setup requires Windows to restart before the WPods Bluetooth driver can load. The service was stopped and the original `BTHUSB` driver reported no problem while the restart was pending. One paired AirPods Pro endpoint was available. No live motion packets have been captured yet.
+
+### Live AirPods Pro 3 motion on Windows
+
+- After the restart, `WPodsService` was running and Windows exposed the paired AirPods. The passive accessory handshake returned 34 packets. A DEVMOTION6 service-16 request produced 341 motion-sized frames in seven seconds, including both 80- and 81-byte envelopes.
+- The decoder accepted 197 real orientation frames in a four-second probe after requesting the service. The experimental `--forward` mode calibrates three live poses and streams neutral-relative pitch, yaw, and roll to the existing loopback receiver. The probe stores no samples and opens no audio or camera streams. [RTBuddy request and layout reference](https://github.com/FIocker/aap-head-tracker)
+- The NV1 diagnostic now verifies the nod and shake in order before selecting motion as an input. The interactive calibration window and NV1 dashboard were opened for the user. Physical calibration and correct recognition of both gestures are still pending.
+- All 182 automated tests passed, including both live-observed packet envelope lengths, channel startup and cleanup, and calibration of separate pitch and yaw axes with synthetic rotations.
+
+### Calibration recovery
+
+- The user reached the first pose after the accessory channel had been open for about 22 minutes. The previous decoder recognized only 80- and 81-byte packets, although the sequence field can grow to more bytes. The decoder now validates the sequence field and payload independently of that growth.
+- Calibration retries a sparse or unstable capture in the same window. A fresh four-second hardware probe accepted 195 live frames after the change. Regression tests cover three-byte sequence values, a malformed sequence terminator, and a sparse capture followed by a stable one. Physical completion of all three poses and recognition of the user's gestures remain pending.
+
+### Motion tracking dropout
+
+- The user completed all three calibration poses. During the nod test, the bridge stopped forwarding. Inspection showed the AirPods still streaming service-16 motion at about 50 Hz, with log type 1 in place of log type 3. The decoder now accepts both observed formats and skips the zeroed orientation frames observed on this hardware.
+- The last three-second live probe accepted 141 usable frames from 148 accessory messages. The bridge requests a renewed sensor stream after a gap and forwards only new valid poses. The diagnostic retries after a short gap. Actual preview confirmation still disarms when tracking is lost.
+- All 13 targeted tests passed. A separate loopback diagnostic survived a simulated 430 ms gap and recognized both gestures in order. The updated dashboard and calibration window were reopened. Physical nod and shake verification is pending.
+
+### Guided AirPods calibration inside NV1
+
+- The offline Devices page now finds the paired AirPods through WPods Service, guides three pose captures, and tests nod and shake inside NV1. The calibrated feed stays in memory and is reused for listening until NV1 closes or the user recalibrates. The guided test keeps the camera, microphone, and speakers closed.
+- The detector waits for the wearer to return to the original straight-ahead position before testing, so the left-turned pose cannot become neutral. A failed or cancelled guided test leaves manual decisions available. Tracking loss during speech review still disarms gesture decisions for that preview.
+- All 188 automated tests passed on Windows, including the dashboard tests. Regression coverage checks pose retries, stale pose selections, neutral calibration, and reuse of the verified motion source.
+- A Windows hardware probe decoded 142 valid frames in three seconds. The first capture in the new guided flow read live AirPods data, reached the second pose, and cancelled cleanly. The updated NV1 window opened on Devices. The wearer still needs to complete all three poses and verify both gestures through the dashboard.
+
+### Clearer AirPods calibration steps
+
+- A focused calibration window shows the current step out of five, one large instruction, and progress through the pose and gesture checks. It keeps the step visible while saving a pose and offers **Start listening** after both gesture checks pass.
+- A sparse, unstable, or out-of-range pose gets a retry at the same step with a specific correction. Nod and shake instructions follow the detector's current movement. Calibrated AirPods allow up to four seconds for the full movement in both practice and speech review while keeping the centered holds and tracking-loss checks.
+- All 191 automated tests passed on Windows, including the calibration window and retry behavior. A live AirPods capture advanced to **Step 2 of 5**, and NV1 reopened on Devices. Physical completion of the nod and shake checks remains pending.
+
+### AirPods gesture recovery in Communication
+
+- The wearer reported that the physical nod and shake both passed the Devices test, while gestures had no response in Communication. The session previously disarmed for the rest of the preview after a short motion gap. The calibrated AirPods path now discards the partial movement and waits for a fresh centered gesture for that exact pending preview. It reconnects the same accessory channel after a transport failure. The confirmation panel shows waiting, ready, next movement, or unavailable.
+- In the offline session regression, a gap interrupts a partial nod without releasing speech. A fresh shake skips the first preview and a fresh nod delivers only the second one. The dashboard test also verifies that **Start listening** from a successful calibration requests AirPods gestures.
+- All 193 automated tests passed on the Windows rerun. The earlier run hit a timing failure in the simulated dashboard demo.
+- A live check with the AirPods microphone and a silent private preview received 28 motion frames before capture, 32 during capture, and 77 after private playback. No microphone audio was saved and the public output was idle. NV1 reopened on Devices. Physical gestures through Communication still need the wearer's check.
+
+### Calibration handoff when the private output is selected later
+
+- The screenshot showed the worker's buttons-only fallback before the first decision. With no private output selected at calibration time, NV1 used the only paired set and stored the empty output label. Comparing that label to the subsequently selected output incorrectly disabled motion. NV1 now verifies that the private endpoint belongs to the same paired AirPods and restarts their motion reader if necessary.
+- Verified on Windows that the actual AirPods endpoint resolves to the same device as single-pair discovery and that the Realtek endpoint is refused as an AirPods identity. Regression tests cover selection after calibration, a different pair, and restarting the reader without retaining old samples.
+- All 195 Windows tests passed. The updated dashboard reopened on Devices. A fresh physical Communication turn remains to be verified.

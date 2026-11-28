@@ -1,4 +1,4 @@
-"""Translate fresh, candidate-scoped webcam observations into terminal decision events."""
+"""Translate fresh, candidate-scoped head motion into decision events."""
 
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -19,15 +19,17 @@ class GestureDecision:
 
 def calibrate(camera: LocalCamera, *, stop: Event | None = None,
               notice: Callable[[str], None] = print,
-              prompt: str = "Face the camera alone and hold your head still for one second.") -> GestureTracker:
+              prompt: str = "Face the camera alone and hold your head still for one second.",
+              timeout_help: str = "Check camera position, lighting and visibility.",
+              max_neutral: float = 20.0) -> GestureTracker:
     """Calibrate neutral from any source with ``read(after)``, ``settings.sensitivity`` and samples with ``at`` and ``pose``."""
     notice(prompt)
-    calibration = Calibration()
+    calibration = Calibration(max_neutral)
     after = monotonic()
     deadline = after + 15
     while monotonic() < deadline:
         if stop is not None and stop.is_set():
-            raise CameraError("Camera calibration cancelled.")
+            raise CameraError("Head tracking calibration cancelled.")
         observation = camera.read(after)
         if observation is None:
             sleep(0.02)
@@ -37,14 +39,16 @@ def calibrate(camera: LocalCamera, *, stop: Event | None = None,
         if neutral is not None:
             notice("Neutral head position calibrated.")
             return GestureTracker(neutral, camera.settings.sensitivity)
-    raise CameraError("Calibration timed out. Check camera position, lighting and visibility.")
+    raise CameraError(f"Calibration timed out. {timeout_help}")
 
 
 class GestureControls:
-    def __init__(self, camera: LocalCamera, tracker: GestureTracker, *, notice: Callable[[str], None] = print):
+    def __init__(self, camera: LocalCamera, tracker: GestureTracker, *,
+                 notice: Callable[[str], None] = print, recover_tracking: bool = False):
         self.camera = camera
         self.tracker = tracker
         self.notice = notice
+        self.recover_tracking = recover_tracking
         self.failed = False
         self.confirmation: Confirmation | None = None
 
@@ -64,33 +68,40 @@ class GestureControls:
         token = self.confirmation
         if self.failed or token is None or monotonic() >= token.expires_at:
             return None
-        try:
-            sample = self.camera.read(self.after)
-        except CameraError as exc:
-            self.failed = True
-            self.camera.stop.set()
-            self.tracker.reset()
-            self.notice(f"{exc} Manual decisions are available.")
+        for _ in range(32):
+            try:
+                sample = self.camera.read(self.after)
+            except CameraError as exc:
+                self.failed = True
+                self.camera.stop.set()
+                self.tracker.reset()
+                self.notice(f"{exc} Manual decisions are available.")
+                return None
+            now = monotonic()
+            if now >= token.expires_at:
+                return None
+            if sample is None or sample.at <= self.after:
+                if not self.seen_face or now - self.after <= MAX_GAP:
+                    return None
+            elif (0 <= now - sample.at <= MAX_GAP
+                  and (not self.seen_face or sample.at - self.after <= MAX_GAP)):
+                self.after = sample.at
+                pose = sample.pose
+                if pose is not None and self.tracker.accepts_pose(pose):
+                    self.seen_face = True
+                    gesture = self.tracker.update(sample.at, pose)
+                    if gesture is not None:
+                        self.confirmation = None
+                        decision = Decision.CONFIRM if gesture is Gesture.NOD else Decision.REJECT
+                        return GestureDecision(token, decision, sample.at)
+                    continue
+                if not self.seen_face:
+                    return None
+            if self.recover_tracking:
+                # A gap invalidates the movement so far. Start again from fresh samples.
+                self.arm(token)
+            else:
+                self.disarm()
+                self.notice("Tracking lost for this preview. Use the manual confirmation controls or Escape.")
             return None
-        now = monotonic()
-        if sample is None:
-            if not self.seen_face or now - self.after <= MAX_GAP:
-                return None
-        elif (sample.at > self.after and 0 <= now - sample.at <= MAX_GAP and now < token.expires_at
-              and (not self.seen_face or sample.at - self.after <= MAX_GAP)):
-            self.after = sample.at
-            pose = sample.pose
-            if pose is not None and pose.facing_camera():
-                self.seen_face = True
-                gesture = self.tracker.update(sample.at, pose)
-                if gesture is not None:
-                    self.confirmation = None
-                    decision = Decision.CONFIRM if gesture is Gesture.NOD else Decision.REJECT
-                    return GestureDecision(token, decision, sample.at)
-                return None
-            if not self.seen_face:
-                return None
-        # Once continuous tracking is lost, only the keyboard can decide this preview.
-        self.disarm()
-        self.notice("Tracking lost for this preview. Use the manual confirmation controls or Escape.")
         return None

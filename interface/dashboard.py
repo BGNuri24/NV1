@@ -16,6 +16,7 @@ from pydantic import ValidationError
 
 from config import SYNTHESIS_VOICES, AudioSettings, GestureSettings, ListeningSettings, MotionSettings
 from core.workflow import Confirmation, Decision, State, StemMode, WorkflowView
+from interface.airpods_calibration import MotionStep
 from interface.dashboard_runtime import BUTTONS_LABEL, SessionOptions, airpods_status, worker
 from interface.stem_controls import StemControlsError, StemPress, StemPressCounter, WindowsStemControls
 from personalization.profile import Profile
@@ -174,6 +175,68 @@ class AudioMeter(Canvas):
             self.create_text(x, 32, text=str(mark), anchor=anchor, fill=MUTED, font=("Segoe UI", 8))
 
 
+class MotionGuide(ctk.CTkToplevel):
+    def __init__(self, parent, capture, close):
+        super().__init__(parent, fg_color=CARD)
+        self.title("AirPods calibration")
+        self.transient(parent)
+        self.geometry(f"490x335+{parent.winfo_rootx() + 85}+{parent.winfo_rooty() + 55}")
+        self.resizable(False, False)
+        self.protocol("WM_DELETE_WINDOW", close)
+        self.bind("<Escape>", lambda _: close())
+        self.bind("<Return>", lambda _: self.primary.invoke() if self.primary.winfo_manager() else None)
+        self.capture = capture
+        self.step = label(self, size=15, bold=True, color=ACCENT)
+        self.step.pack(fill="x", padx=26, pady=(22, 4))
+        self.progress = ctk.CTkProgressBar(self, height=7, fg_color=EDGE, progress_color=ACCENT)
+        self.progress.pack(fill="x", padx=26, pady=(0, 16))
+        self.heading = label(self, size=29, bold=True)
+        self.heading.pack(fill="x", padx=26)
+        self.instruction = label(self, size=18, wraplength=430)
+        self.instruction.pack(fill="x", padx=26, pady=(9, 3))
+        self.detail = label(self, size=14, color=MUTED, wraplength=430)
+        self.detail.pack(fill="x", padx=26)
+        actions = ctk.CTkFrame(self, fg_color="transparent")
+        actions.pack(side="bottom", fill="x", padx=26, pady=22)
+        self.primary = button(actions, "", None, primary=True, width=150)
+        self.secondary = button(actions, "Cancel", close, width=100)
+        self.secondary.pack(side="right")
+        self.grab_set()
+        self.focus_set()
+
+    def _action(self, text="", command=None):
+        if command is None:
+            self.primary.pack_forget()
+            return
+        self.primary.configure(text=text, command=command)
+        self.primary.pack(side="left")
+        self.primary.focus_set()
+
+    def show(self, step: MotionStep):
+        self.step.configure(text=f"Step {step.number} of 5" if step.number else "AirPods calibration")
+        self.progress.set(step.number / 5)
+        self.heading.configure(text=step.title)
+        self.instruction.configure(text=step.instruction)
+        self.detail.configure(text=step.detail)
+        self.secondary.configure(text="Cancel")
+        if step.capture is None:
+            self._action()
+        else:
+            self._action("Capture pose", lambda: self.capture(step.capture))
+
+    def finish(self, title, message, action="", command=None):
+        self.heading.configure(text=title)
+        self.instruction.configure(text=message)
+        self.detail.configure(text="")
+        self.secondary.configure(text="Close")
+        self._action(action, command)
+
+    def wait(self, message):
+        self._action()
+        self.instruction.configure(text=message)
+        self.detail.configure(text="")
+
+
 class Dashboard(ctk.CTk):
     def __init__(self, *, demo=False, offline=False, airpods_stem=False):
         super().__init__(fg_color=BG)
@@ -187,6 +250,9 @@ class Dashboard(ctk.CTk):
         self.mode = StringVar(value=BUTTONS_LABEL if self.offline else "")
         self.decide_with = StringVar(value=AIRPODS_STEM_REVIEW if self.airpods_stem else AIRPODS_MOTION)
         self.busy = ""
+        self.motion_guide: MotionGuide | None = None
+        self.motion_ready = False
+        self.gesture_feedback = (None, "")
         self.view = WorkflowView()
         self.sent = None
         self.closing = False
@@ -411,28 +477,35 @@ class Dashboard(ctk.CTk):
         self.private_menu = self._field(routes, "Private output · AirPods", self.private, [PLACEHOLDER])
         self.public_menu = self._field(routes, "Public output · Speakers", self.public, [PLACEHOLDER])
         self.camera = StringVar(value="Off")
-        self.camera_menu = self._field(routes, "Camera", self.camera, ["Off", *(f"Camera {index}" for index in range(5))])
-        self.session_settings.extend((self.mic_menu, self.private_menu, self.public_menu, self.camera_menu))
+        self.session_settings.extend((self.mic_menu, self.private_menu, self.public_menu))
         self.stem_test_status = StringVar(value="Test AirPods buttons checks the selected press mode.")
         if self.offline:
-            self.camera_menu.configure(state="disabled")
             self.session_settings.append(self._field(
                 routes, "Decide with · offline test", self.decide_with, [*STEM_MODES, AIRPODS_MOTION, BUTTONS_ONLY],
             ))
             label(routes, textvariable=self.stem_test_status, size=13, color=MUTED,
                   wraplength=600).pack(fill="x", padx=16, pady=(2, 0))
+        else:
+            self.camera_menu = self._field(routes, "Camera", self.camera, ["Off", *(f"Camera {index}" for index in range(5))])
+            self.session_settings.append(self.camera_menu)
         for variable in (self.mic, self.private, self.public):
             variable.trace_add("write", lambda *_: self.after_idle(self._maybe_auto_start))
         actions = ctk.CTkFrame(routes, fg_color="transparent")
         actions.pack(fill="x", padx=16, pady=12)
-        for title, action in (
-            ("Refresh audio", lambda: self._request("devices", self.offline)),
-            ("Scan cameras", lambda: self._request("cameras")),
-            ("Calibrate", self._calibrate),
-        ):
-            control = button(actions, title, action)
+        checks = [("Refresh audio", lambda: self._request("devices", self.offline), 146)]
+        if self.offline:
+            checks.extend((("Test AirPods motion", self._test_airpods_motion, 188),
+                           ("Recalibrate AirPods", lambda: self._test_airpods_motion(recalibrate=True), 176)))
+        else:
+            checks.extend((("Scan cameras", lambda: self._request("cameras"), 146), ("Calibrate", self._calibrate, 146)))
+        for title, action, width in checks:
+            control = button(actions, title, action, width=width)
             control.pack(side="left", padx=(0, 7))
             self.audio_controls.append(control)
+        if self.offline:
+            self.motion_status = StringVar(value="Wear both AirPods, then click Test AirPods motion.")
+            label(routes, textvariable=self.motion_status, size=13, color=MUTED,
+                  wraplength=600).pack(fill="x", padx=16, pady=(0, 10))
         tones = ctk.CTkFrame(routes, fg_color="transparent")
         tones.pack(fill="x", padx=16, pady=(0, 14))
         for route, title in (("private", "Test private tone"), ("public", "Test speaker tone")):
@@ -495,8 +568,9 @@ class Dashboard(ctk.CTk):
                 label(settings, textvariable=self.voice_status, size=12, color=MUTED,
                       wraplength=570).pack(fill="x", padx=16, pady=(3, 8))
         self.access["shortcut"].trace_add("write", self._shortcut_changed)
-        label(settings, "Set the camera to Off in Devices to use manual confirmation exclusively.",
-              size=13, color=MUTED, wraplength=590).pack(fill="x", padx=16, pady=12)
+        if not self.offline:
+            label(settings, "Set the camera to Off in Devices to use manual confirmation exclusively.",
+                  size=13, color=MUTED, wraplength=590).pack(fill="x", padx=16, pady=12)
         label(page, textvariable=self.notice, size=13, color=MUTED, wraplength=680).pack(fill="x", padx=16, pady=8)
 
     def _build_memory(self, page):
@@ -548,7 +622,7 @@ class Dashboard(ctk.CTk):
         set_enabled(self.start_button, idle, primary=True)
         set_enabled(self.manual_button, idle)
         set_enabled(self.stop_button, active)
-        cancellable = self.busy in ("calibrate", "cameras", "mic_test", "stem_test", "voice_preview")
+        cancellable = self.busy in ("calibrate", "cameras", "mic_test", "stem_test", "voice_preview", "motion_setup")
         set_enabled(self.cancel_device, cancellable)
         for control in self.session_settings:
             control.configure(state="disabled" if active else "normal")
@@ -662,6 +736,38 @@ class Dashboard(ctk.CTk):
             self._request("calibrate", settings)
         except ValueError as exc:
             self.notice.set(str(exc))
+
+    def _test_airpods_motion(self, *, recalibrate=False):
+        if self.busy or self.closing:
+            return
+        try:
+            settings = MotionSettings(sensitivity=float(self.access["sensitivity"].get()))
+        except ValueError as exc:
+            self.motion_status.set(str(exc))
+            return
+        if self.motion_guide is None:
+            self.motion_guide = MotionGuide(self, self._capture_motion_pose, self._close_motion_guide)
+        self.motion_ready = False
+        self.motion_guide.show(MotionStep(0, "Connecting to AirPods", "Wear both AirPods and keep them connected."))
+        self.motion_status.set("Checking the AirPods connection…")
+        self._request("motion_setup", (settings, self._selection(self.private), recalibrate))
+
+    def _capture_motion_pose(self, token):
+        if self.busy == "motion_setup" and not self.stop_event.is_set():
+            self.motion_guide.wait("Hold still. Saving this pose…")
+            self.decisions.put(("capture_motion_pose", token))
+
+    def _close_motion_guide(self):
+        if self.busy == "motion_setup":
+            self.stop_session()
+        elif self.motion_guide is not None:
+            self.motion_guide.destroy()
+            self.motion_guide = None
+
+    def _start_after_motion_test(self):
+        self._close_motion_guide()
+        self._show("Communication")
+        self._start(False)
 
     def _test_tone(self, route):
         try:
@@ -924,6 +1030,8 @@ class Dashboard(ctk.CTk):
                         else f"Press once again to speak · {seconds:.0f} s")
             elif self.stem_token is not None and stem_option is not None:
                 gate = f"Repeat press pattern {stem_option + 1} to speak · {seconds:.0f} s"
+            elif token == self.gesture_feedback[0]:
+                gate = f"{self.gesture_feedback[1]} · {seconds:.0f} s"
             else:
                 gate = f"Your decision · {seconds:.0f} s"
         elif token is not None and token == self.sent:
@@ -1011,11 +1119,35 @@ class Dashboard(ctk.CTk):
                 self._load_profile(value)
             elif name == "mode":
                 self.mode.set(value)
+            elif name == "gesture_feedback":
+                self.gesture_feedback = value
+            elif name == "airpods_motion_ready":
+                if not self.stop_event.is_set():
+                    self.motion_ready = True
+                    self.decide_with.set(AIRPODS_MOTION)
+            elif name == "motion_status":
+                self.motion_status.set(value)
+            elif name == "motion_step":
+                if self.motion_guide is not None and not self.stop_event.is_set():
+                    self.motion_guide.show(value)
             elif name in ("notice", "error"):
-                status = self.voice_status if self.busy == "voice_preview" else self.notice
+                status = {"voice_preview": getattr(self, "voice_status", self.notice),
+                          "motion_setup": getattr(self, "motion_status", self.notice)}.get(self.busy, self.notice)
                 status.set(value)
             elif name == "finished":
                 self.busy = ""
+                if value == "motion_setup" and self.motion_guide is not None:
+                    if self.stop_event.is_set():
+                        self.motion_status.set("Motion test cancelled.")
+                        self.motion_guide.finish("Calibration cancelled", "You can try again when you’re ready.",
+                                                 "Try again", self._test_airpods_motion)
+                    elif self.motion_ready:
+                        self.motion_status.set("AirPods gestures ready. Nod to confirm or shake to skip a preview.")
+                        self.motion_guide.finish("AirPods gestures ready", "Nod to confirm a preview. Shake to skip it.",
+                                                 "Start listening", self._start_after_motion_test)
+                    else:
+                        self.motion_guide.finish("Let’s try again", self.motion_status.get(),
+                                                 "Try again", self._test_airpods_motion)
                 self._sync_buttons()
                 if value == "voice_preview" and self.stop_event.is_set():
                     self.voice_status.set("Voice sample cancelled.")
@@ -1034,6 +1166,8 @@ class Dashboard(ctk.CTk):
         if not self.process.is_alive():
             self._close_stem_controls()
             self.busy = "offline"
+            if self.motion_guide is not None:
+                self.motion_guide.finish("Motion test stopped", "Restart NV1 to reconnect the AirPods.")
             self._sync_buttons()
             self.notice.set("The audio process exited. Restart the dashboard to reconnect.")
             self._apply_view(WorkflowView())
@@ -1048,10 +1182,14 @@ class Dashboard(ctk.CTk):
         if self.busy == "stem_test":
             self._finish_stem_test("AirPods button test cancelled.")
             return
-        if not self.demo and self.busy in ("calibrate", "cameras", "mic_test", "voice_preview"):
+        if not self.demo and self.busy in ("calibrate", "cameras", "mic_test", "voice_preview", "motion_setup"):
             self.stop_event.set()
             if self.busy == "voice_preview":
                 self.voice_status.set("Cancelling the voice sample…")
+            elif self.busy == "motion_setup":
+                self.motion_status.set("Cancelling the motion test…")
+                if self.motion_guide is not None:
+                    self.motion_guide.wait("Cancelling…")
             else:
                 self.notice.set("Cancelling the device check…")
             return
@@ -1162,6 +1300,9 @@ class Dashboard(ctk.CTk):
             return
         self.closing = True
         self._close_stem_controls()
+        if self.motion_guide is not None:
+            self.motion_guide.destroy()
+            self.motion_guide = None
         if self.demo:
             self._cancel_demo_callbacks()
             self.destroy()
