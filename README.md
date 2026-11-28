@@ -43,7 +43,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\launch.ps1 -Check 
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\launch.ps1 -Offline
 ```
 
-Put the three exact WASAPI names in `.env` (`SECOND_VOICE_INPUT_DEVICE`, `SECOND_VOICE_PRIVATE_DEVICE`, `SECOND_VOICE_PUBLIC_DEVICE`). **Listening then starts by itself when the window opens.** Otherwise select them in **Devices**, and listening starts as soon as all three are chosen. The first start loads both models, which takes up to a minute.
+Put the three exact WASAPI names in `.env` (`SECOND_VOICE_INPUT_DEVICE`, `SECOND_VOICE_PRIVATE_DEVICE`, `SECOND_VOICE_PUBLIC_DEVICE`). **Listening then starts by itself when the window opens.** Otherwise select them in **Devices**, and listening starts as soon as all three are chosen. The first preview takes longer while the local models load. The Communication page shows the raw transcript above the ranked options and marks the option currently being previewed.
 
 Each turn works like this:
 

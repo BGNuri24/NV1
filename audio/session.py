@@ -17,6 +17,10 @@ from audio.errors import AudioCancelled, AudioDeviceError, AudioStreamError
 from audio.vad import FRAME_SECONDS, Utterance, VoiceDetector
 from audio.wav import AudioClip
 from config import MAX_RECORD_SECONDS, AudioSettings, ListeningSettings
+
+_PRIVATE_PREVIEW_LEAD_IN_SECONDS = 0.35
+_OUTPUT_TAIL_SECONDS = 0.25
+
 # Serialize sessions so both microphone capture and playback own the audio stack in turn.
 _stream_lock = Lock()
 
@@ -356,12 +360,21 @@ class AudioSession:
                 raise AudioDeviceError("The selected output routes changed. Reconnect and rerun the device list.")
             if device == routes.public:
                 negotiate_format(routes.private, "output", clip.sample_rate)
-            self._play(device, clip, stop=stop)
+                self._play(device, clip, stop=stop)
+            else:
+                self._play(device, clip, stop=stop, lead_in_seconds=_PRIVATE_PREVIEW_LEAD_IN_SECONDS)
 
     @staticmethod
-    def _play(device: Device, clip: AudioClip, *, stop: Event | None = None) -> None:
+    def _play(
+        device: Device, clip: AudioClip, *, stop: Event | None = None, lead_in_seconds: float = 0
+    ) -> None:
         stream_format = negotiate_format(device, "output", clip.sample_rate)
         samples = clip.for_playback(stream_format.sample_rate, stream_format.channels)
+        # Let Bluetooth start before speech and let the render endpoint finish the last word
+        # before closing the stream. The preview and confirmed speech samples stay intact.
+        lead_in_frames = round(lead_in_seconds * stream_format.sample_rate)
+        tail_frames = round(_OUTPUT_TAIL_SECONDS * stream_format.sample_rate)
+        samples = np.pad(samples, ((lead_in_frames, tail_frames), (0, 0)))
         if stop is None:
             _exchange_frames(device, stream_format, samples, recording=False)
         else:

@@ -331,3 +331,16 @@ Real localhost UDP packets drove nod → confirm and shake → reject, ignored m
 - false nods during conversation
 - motion through Bluetooth profile switches
 - behavior with impaired speech, which needs consenting participants
+
+### Offline playback follow-up
+
+- The user reported inaudible playback after real offline recognition and reconstruction. Windows listed distinct WASAPI endpoints for the AirPods headphones and Realtek speakers. The Realtek endpoint was unmuted at 8% (−38 dB) and was raised to 25% for the test.
+- The playback path now adds 350 ms before private speech and 250 ms after output samples to give the endpoint time to start and finish. The same speech frames go to the two explicitly selected endpoints. The dashboard clears delivery status when the next turn begins.
+- A native endpoint loopback check received the start, middle, and end of a fixed local voice clip on the AirPods and of a fixed test tone on the Realtek speakers. Audible speech on both routes still needs confirmation in the restarted dashboard.
+
+### Ranked options and listening startup
+
+- The dashboard shows raw speech-to-text followed by Best option, Second best, and Third best. The active private preview is marked and the original ranks stay visible through rejection. Unavailable options appear as a dash.
+- Offline capture starts before the transcription and reconstruction models load. The model adapters load once when first used. AirPods motion calibration runs alongside listening and a silent bridge leaves the buttons available.
+- On this PC, the previous cold model preparation took 6.02 s and the silent bridge check took another 5.10 s. The updated worker reached the capture call in 0.38 s with a silent bridge and a local Silero setup. The capture call was replaced with a timing probe.
+- Set the Realtek speaker endpoint from 25% to 100% at the user's request. Windows reported the endpoint unmuted.

@@ -5,6 +5,7 @@ import os
 import socket
 import struct
 import unittest
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from queue import Empty, Queue
@@ -25,7 +26,7 @@ from ai.transcription import Transcript, TranscriptionConfigError
 from audio.errors import AudioCancelled, AudioStreamError
 from audio.wav import AudioClip
 from config import AudioSettings, ListeningSettings, MotionSettings, OfflineSettings
-from core.workflow import Decision, State
+from core.workflow import Decision, State, WorkflowView
 from interface.dashboard_runtime import BUTTONS_LABEL, MOTION_LABEL, SessionOptions, _providers, _session
 from interface.gesture_controls import GestureControls
 from vision.airpods_motion import AirPodsMotion, MotionError, parse_packet
@@ -373,6 +374,28 @@ class OfflineSessionTests(unittest.TestCase):
         played, markers = self.run_session([Decision.REJECT, None], listens=1)
         self.assertEqual(played[:3], [("listen",), ("private", markers[OPTIONS[0]]), ("private", markers[OPTIONS[1]])])
         self.assertNotIn("public", [event[0] for event in played])
+        views = [value for name, value in self.events if name == "view" and value.confirmation]
+        self.assertEqual({view.ranked_options for view in views}, {OPTIONS})
+        self.assertEqual({view.candidate for view in views}, set(OPTIONS[:2]))
+
+    def test_offline_listening_does_not_wait_for_motion_calibration(self):
+        listening = Event()
+        heard_before_calibration = []
+        capture = FakeAudio.listen_for_speech
+
+        def listen(audio, *args, **kwargs):
+            listening.set()
+            return capture(audio, *args, **kwargs)
+
+        def calibrate_motion(_motion, _stop, _notify):
+            heard_before_calibration.append(listening.wait(timeout=1))
+            return None
+
+        with patch.object(FakeAudio, "listen_for_speech", listen), \
+                patch("interface.dashboard_runtime.AirPodsMotion", return_value=nullcontext()), \
+                patch("interface.dashboard_runtime._calibrate_motion", side_effect=calibrate_motion):
+            self.run_session([Decision.CONFIRM], listens=1, motion=MotionSettings())
+        self.assertEqual(heard_before_calibration, [True])
 
     def test_confirm_plays_that_exact_sentence_once_then_listens_again(self):
         played, markers = self.run_session([Decision.REJECT, Decision.CONFIRM])
@@ -465,6 +488,16 @@ class OfflineDashboardTests(unittest.TestCase):
         self.assertTrue(options.offline)
         self.assertIsNotNone(options.motion)
         self.assertIsNone(options.gestures)
+        app._apply_view(WorkflowView(message="Delivered."))
+        self.assertEqual(app.notice.get(), "Delivered.")
+        app._apply_view(WorkflowView(state=State.AWAITING_CONFIRMATION))
+        self.assertEqual(app.public_value, "Locked")
+        self.assertEqual(app.notice.get(), "")
+        app._apply_view(WorkflowView(state=State.PRIVATE_PLAYBACK, transcript="call Mary at 5",
+                                     candidate=OPTIONS[1], alternatives=OPTIONS[2:], ranked_options=OPTIONS))
+        self.assertEqual(app.transcript.get("1.0", "end-1c"), "call Mary at 5")
+        self.assertEqual(tuple(option.get("1.0", "end-1c") for _, _, option in app.option_rows), OPTIONS)
+        self.assertEqual(app.option_rows[1][1].cget("text"), "Second best · Current preview")
         requests.put.reset_mock()
         app.busy = ""
         app._maybe_auto_start()  # only once per launch; a stopped or failed session stays stopped

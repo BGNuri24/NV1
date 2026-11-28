@@ -99,7 +99,7 @@ class SessionTests(unittest.TestCase):
         def stream_factory(recording, **kwargs):
             stream = Mock(latency=0.1)
             index = kwargs["device"]
-            frames = 2048 if recording else 20_000
+            frames = 2048 if recording else 48_000
             data = np.full((frames, kwargs["channels"]), 0.125 if recording else -1, dtype=np.float32)
 
             def start():
