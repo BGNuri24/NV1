@@ -225,6 +225,45 @@ Also check the following:
 - All 112 tests passed on Windows against Python 3.11.18, including seven dashboard tests. `pip check` passed. The Windows demo check exercised all four pages, rejection, stale confirmation and confirmation of the replacement. The live window received four WASAPI endpoints from its worker.
 - Windows exposed AirPods output with no selectable AirPods input during the desktop check. Physical microphone-to-speaker verification with AirPods and gestures remains pending. See the [dashboard launch and setup instructions](README.md#launch-the-desktop-dashboard-stage-8).
 
-## Pending verification
+## Stage 9 — pre-release engineering audit
 
-Physical verification of the integrated prototype remains pending.
+**Release status.** Offline verification passed. Hold a live release until the AirPods and camera checks pass and a credentialed run measures the six-second processing target.
+
+### Fixed defects
+
+- Manual capture could open the microphone after cancellation or accept a partial clip after an unexpected stream stop. It now checks cancellation before opening and starting the stream and rejects early termination without an explicit stop.
+- Rearming a camera cleared the frame buffer but used the camera's original startup time for the first-frame deadline. A fresh decision window could therefore disable gestures before its first frame arrived. Each rearm now starts a fresh deadline. Disconnect and stale-frame checks still fail closed.
+- Reconstruction compared numeric sets and a single negation flag. It now retains the order and multiplicity of explicit numeric literals and checks the number of English negation markers. These checks are conservative safeguards for literal details.
+- Transcription could surface a server-controlled error body, and the HTTP adapters inherited `OPENAI_BASE_URL` even when the user authorized OpenAI specifically. Errors now suppress reflected provider content, and default HTTP clients target the OpenAI host.
+- The Python 3.12+ NumPy pin conflicted with the vision extra's OpenCV pin. The vision extra now selects a compatible OpenCV wheel on Python 3.12+. The Windows Python 3.14 dependency graph resolved successfully. The running suite used Python 3.11.18. [OpenCV 4.13 release notes](https://github.com/opencv/opencv-python/releases/tag/92)
+- The dashboard records the first transcription, reconstruction and synthesis durations on a high-resolution clock. It avoids repeated idle meter messages and clears the live level display when capture ends. The audit verified that accepted playback reuses the private clip and that failed or empty capture skips downstream requests.
+
+### Verification
+
+- On 2026-11-28, **123 automated tests passed**, including 11 new audit regressions. `pip check` found no broken requirements. The suite covers normal and fragmented speech, ambiguity, quantities and negation, long pauses, empty clips, rejection, duplicate or invalid confirmations, stale gestures, camera and audio failures, route isolation, network/API failures, feedback guards, cancellation, and invalid transitions.
+- The Windows host enumerated AirPods output at 44.1 kHz stereo, USB speaker output at 48 kHz stereo and USB microphone input at 32 kHz mono. Format probes passed with no recording or playback. AirPods capture appeared only as WDM-KS. DirectShow found no webcam at indices 0–4.
+- A Windows dashboard smoke test rendered the per-stage timing breakdown and confirmed that its simulated private-playback state kept the public confirmation button disabled.
+- Ignore checks passed for local environment files, WAVs, the recording directory and profiles. Reachable Git refs showed only `.env.example` among the scanned private artifact paths. The credential-shape scan returned zero file matches. Raw audio remains in memory unless a diagnostic is explicitly asked to save a WAV. Camera frames stay local and transient.
+
+### Measured latency
+
+Windows Python 3.11.18. The pipeline benchmark used real WAV encoding, SDK request handling, synthesis event parsing and audio resampling with mocked network transports and WASAPI callbacks. It used a four-second capture fixture and one-second PCM playback fixture, with no wall-clock playback, Bluetooth delay, or service time. Results are local overhead measured over 40 runs after five warm-ups.
+
+| Stage | Median | P95 |
+| --- | ---: | ---: |
+| Capture callbacks and clip assembly | 1.26 ms | 1.68 ms |
+| Transcription adapter | 1.46 ms | 1.88 ms |
+| Reconstruction adapter | 2.23 ms | 2.93 ms |
+| Synthesis adapter | 0.55 ms | 0.86 ms |
+| Private playback resampling and callbacks | 0.72 ms | 1.11 ms |
+| Confirmed public playback resampling and callbacks | 0.66 ms | 0.93 ms |
+| Total local processing to preview readiness | **4.33 ms** | **5.09 ms** |
+
+Real local inference over 100 frames measured **0.35 ms median / 0.50 ms P95** for Silero on 32 ms frames from a 48 kHz speech fixture. MediaPipe pose inference on a 640 px public portrait measured **10.77 ms median / 11.74 ms P95**. Run `python -m tests.benchmark_pipeline --runs 40` to repeat the offline pipeline benchmark. The live dashboard can show the three provider stage timings. The six-second end-to-end AI target remains unverified.
+
+### External data flows and release blockers
+
+- Transcription sends one consented, in-memory WAV and settings to OpenAI's `/v1/audio/transcriptions`. Reconstruction sends transcript text and any separately authorized bounded profile hints to `/v1/responses` with `store=false`. Synthesis sends only the candidate text and voice settings to OpenAI's Realtime endpoint. OpenAI applies account and endpoint retention rules. [OpenAI API data controls](https://developers.openai.com/api/docs/guides/your-data)
+- On the target PC, verify the exact AirPods WASAPI input and private output, independent speakers, and audible routing through repeated Bluetooth profile changes and AirPods disconnection. Confirm the microphone closes while previews and speaker playback run. Test for acoustic feedback after listening resumes.
+- With a working webcam, verify calibration and deliberate gestures over repeated previews and after camera unplug, replug, face loss or passersby. A driver blocked in a native read can delay physical handle release. Restart the app after camera replacement before recalibrating.
+- With an authorized API key, run representative speech through the live workflow and record per-stage and total AI latency before release. Validate fragmented and weak speech, false gesture confirmations and wrong-meaning previews with consenting users. The current host had no API credentials and exposed no selectable AirPods input or webcam for these checks.

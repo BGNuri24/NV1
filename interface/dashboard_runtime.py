@@ -137,13 +137,17 @@ def _session(options: SessionOptions, manual: bool, decisions, events, stop, neu
 
     def observe() -> None:
         previous = None
+        metering = False
         while not finished.is_set():
             view = workflow.view()
             if view != previous:
                 events.put(("view", view))
                 previous = view
-            level = peak if view.state in (State.LISTENING, State.RECORDING) and monotonic() - peak_at < 0.25 else 0.0
-            events.put(("meter", level))
+            capturing = view.state in (State.LISTENING, State.RECORDING)
+            if capturing or metering:
+                level = peak if capturing and monotonic() - peak_at < 0.25 else 0.0
+                events.put(("meter", level))
+            metering = capturing
             finished.wait(0.05)
 
     with ExitStack() as stack:

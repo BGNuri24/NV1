@@ -293,6 +293,7 @@ class Dashboard(ctk.CTk):
         self.public_label.pack(fill="x", padx=16)
         self.latency_label = label(gate, "Processing · —", size=13, color=MUTED)
         self.latency_label.pack(fill="x", padx=16, pady=(0, 9))
+        self.stage_latency = label(gate, size=12, color=MUTED, wraplength=270)
         label(page, textvariable=self.notice, size=13, color=MUTED, wraplength=710).pack(
             fill="x", padx=15, pady=(0, 7),
         )
@@ -589,6 +590,17 @@ class Dashboard(ctk.CTk):
         self.public_label.configure(text=f"{'Simulated speakers' if self.demo else 'Speakers'} · {self.public_value}")
         latency = "—" if view.processing_seconds is None else f"{view.processing_seconds:.2f} s"
         self.latency_label.configure(text=f"Processing · {latency}")
+        stages = dict(view.stage_seconds)
+        detail = "  ·  ".join(
+            f"{title} {stages[key]:.2f} s"
+            for key, title in (("transcription", "ASR"), ("reconstruction", "Intent"), ("synthesis", "Voice"))
+            if key in stages
+        )
+        if detail:
+            self.stage_latency.configure(text=detail)
+            self.stage_latency.pack(fill="x", padx=16, pady=(0, 9))
+        else:
+            self.stage_latency.pack_forget()
         if view.message:
             self.notice.set(view.message)
         self._update_gate()
@@ -689,6 +701,8 @@ class Dashboard(ctk.CTk):
         self.poll_handle = self.after(35, self._poll)
 
     def _meter(self, value):
+        if not self.demo and not value and self.view.state not in (State.LISTENING, State.RECORDING):
+            self.meter.history = [0.0] * len(self.meter.history)
         self.meter.sample(value)
         self.peak_label.configure(text=f"{20 * log10(value):.0f} dBFS" if value > 0 else "— dBFS")
 
