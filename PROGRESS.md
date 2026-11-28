@@ -210,6 +210,14 @@ Also check the following:
 - The versioned Silero model scored 100 silent frames at each of 16 kHz and 48 kHz without triggering. The local offline check produced an utterance for the upstream speech fixture, the fixture attenuated by 20 dB, and overlapping speech at 48 kHz. Stationary noise produced no utterance. Speech detected in the overlap still requires the same candidate-scoped confirmation.
 - Windows exposed an AirPods WASAPI output and a USB microphone. The AirPods microphone appeared only in WDM-KS, so the physical AirPods-to-gesture loop, detection quality with impaired speech, and acoustic feedback suppression remain unverified. Follow the [Stage 6 physical checks](README.md#use-automatic-listening-stage-6).
 
+## Stage 7 — retrieval-based personalization
+
+- Added a versioned local JSON profile for language, frequent words, names, custom vocabulary, common expressions, confirmed transcript-to-sentence pairs, voice and accessibility settings. The ignored profile directory contains application-managed atomic writes and supports inspection, validation, disablement and deletion.
+- Communication requires an enabled profile and `--personalize`. Learning and context sharing have separate permissions. Learning saves text only after the exact confirmed candidate completes public playback. Rejection, expiry, cancellation and playback failures do not create entries.
+- Retrieval ranks matching fragments and vocabulary ahead of cloud reconstruction. It filters incompatible literal details and adds at most three pairs, six hints and 1,200 UTF-8 bytes. The current input retains priority. This feature uses saved text as context without changing model weights.
+- On 2026-11-28, all 105 tests passed on Windows, including eight Stage 7 tests. The mocked demonstration checked that an authorized example changes the reconstruction context, differing quantities and English negation remain protected, and rejected or incomplete turns leave the profile untouched. The profile lifecycle and interrupted atomic replacement were also exercised. `pip check` passed.
+- Git ignored the profile and its temporary files. Live OpenAI reconstruction quality and the hands-free hardware demonstration remain unverified. The [Stage 7 procedure](README.md#use-and-manage-personalization-stage-7) includes a repeatable offline check.
+
 ## Pending stages
 
-Stages 7–8 and physical verification of the integrated prototype remain pending.
+Stage 8 and physical verification of the integrated prototype remain pending.

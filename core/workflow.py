@@ -9,6 +9,7 @@ from threading import Event, Lock
 from time import monotonic
 from typing import Protocol
 from uuid import UUID, uuid4
+from warnings import warn
 
 from ai.reconstruction import ReconstructionError, ReconstructionInput, ReconstructionResult, Suggestion
 from ai.synthesis import SynthesisError, Synthesizer
@@ -18,6 +19,8 @@ from audio.session import AudioSession, PlaybackRoutes, validate_record_seconds
 from audio.vad import VoiceDetector
 from audio.wav import AudioClip
 from config import ListeningSettings
+from personalization.profile import ProfileError
+from personalization.retrieval import Personalization
 
 
 class State(StrEnum):
@@ -55,6 +58,7 @@ class _Preview:
     confirmation: Confirmation
     routes: PlaybackRoutes
     clip: AudioClip
+    sentence: str
 
 
 @dataclass(slots=True)
@@ -63,6 +67,7 @@ class _Attempt:
     stop: Event
     remaining: deque[Suggestion] = field(default_factory=deque)
     question: str | None = None
+    transcript: tuple[str, str | None] | None = None
 
 
 class _AttemptCancelled(Exception):
@@ -75,6 +80,7 @@ class CommunicationWorkflow:
     def __init__(
         self, audio: AudioSession, transcriber: Transcriber, reconstructor: Reconstructor, synthesizer: Synthesizer,
         *, confirmation_seconds: float = 30, clock: Callable[[], float] = monotonic,
+        personalization: Personalization | None = None,
     ) -> None:
         if not isfinite(confirmation_seconds) or not 1 <= confirmation_seconds <= 300:
             raise ValueError("Confirmation time must be between 1 and 300 seconds.")
@@ -84,6 +90,7 @@ class CommunicationWorkflow:
         self._synthesizer = synthesizer
         self._confirmation_seconds = confirmation_seconds
         self._clock = clock
+        self._personalization = personalization
         self._lock = Lock()
         self._state = State.IDLE
         self._message = ""
@@ -247,9 +254,13 @@ class CommunicationWorkflow:
             return
 
         self._advance(attempt, State.TRANSCRIBING, State.RECONSTRUCTING)
-        result = self._reconstructor.reconstruct(
-            ReconstructionInput(original_transcript=transcript.text, language=transcript.language)
-        )
+        utterance = ReconstructionInput(original_transcript=transcript.text, language=transcript.language)
+        if self._personalization is not None:
+            try:
+                utterance = self._personalization.enrich(utterance)
+            except ProfileError:
+                warn("The local profile could not be read. Reconstruction continued without it.", stacklevel=1)
+        result = self._reconstructor.reconstruct(utterance)
         if result.original_transcript != transcript.text:
             raise ReconstructionError("The reconstruction did not match the current transcript.")
         with self._lock:
@@ -259,6 +270,8 @@ class CommunicationWorkflow:
                 return
             attempt.remaining.extend(result.suggestions)
             attempt.question = result.clarification_question
+            if self._personalization is not None:
+                attempt.transcript = (transcript.text, transcript.language)
             self._state = State.GENERATING_AUDIO
         self._preview_next(attempt, routes)
 
@@ -274,7 +287,7 @@ class CommunicationWorkflow:
         with self._lock:
             self._check_locked(attempt, State.PRIVATE_PLAYBACK)
             confirmation = Confirmation(attempt.id, suggestion.id, self._clock() + self._confirmation_seconds)
-            self._preview = _Preview(confirmation, routes, clip)
+            self._preview = _Preview(confirmation, routes, clip, suggestion.proposed_sentence)
             self._state = State.AWAITING_CONFIRMATION
 
     def _deliver(self, attempt: _Attempt, preview: _Preview) -> None:
@@ -283,4 +296,11 @@ class CommunicationWorkflow:
         self._audio._play_confirmed(preview.routes, preview.clip, attempt.stop)
         with self._lock:
             self._check_locked(attempt, State.PUBLIC_PLAYBACK)
-            self._finish_locked(State.IDLE, "Delivered.")
+            message = "Delivered."
+            if self._personalization is not None and attempt.transcript is not None:
+                transcript, language = attempt.transcript
+                try:
+                    self._personalization.remember(transcript, preview.sentence, language)
+                except ProfileError:
+                    message = "Delivered. The local profile could not be updated."
+            self._finish_locked(State.IDLE, message)

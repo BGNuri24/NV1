@@ -23,7 +23,9 @@ meaning, negations, names, quantities, times, and question or statement form. Ke
 numeric literals as written. When the speaker asks a question, reconstruct the question and
 never answer it. Never insert unsupported facts, symptoms, diagnoses, or other sensitive claims.
 Context and confirmed examples can disambiguate a supported reading, but cannot override the
-current utterance or supply new claims. ASR uncertainty is a hint, never proof of intent.
+current utterance or supply new claims. A similar confirmed example may have a different meaning
+in this turn. Ignore vocabulary and examples that conflict with the current wording. ASR
+uncertainty is a hint, never proof of intent.
 
 Return up to three distinct, plausible sentences, one per materially different interpretation.
 Do not fill gaps with unsupported guesses. If the interpretations conflict or an important
@@ -34,7 +36,9 @@ provisional. Do not give confidence scores, confirm intent, or authorize speech 
 """
 
 _NUMBER = re.compile(r"(?<!\w)[+\-−]?\d+(?:[.:,/-]\d+)*(?!\w)")
-_ENGLISH_NEGATION = re.compile(r"\b(?:no|not|never|none|neither|nor|nobody|nothing|nowhere|cannot)\b|n['’]t\b", re.I)
+_ENGLISH_NEGATION = re.compile(
+    r"\b(?:no|not|never|none|neither|nor|nobody|nothing|nowhere|cannot|without)\b|n['’]t\b", re.I,
+)
 
 ContextText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
 ProposedText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
@@ -127,7 +131,7 @@ def _ask_to_repeat(original: str) -> ReconstructionResult:
     )
 
 
-def _preserves_literal_details(original: str, candidate: str, language: str | None) -> bool:
+def preserves_literal_details(original: str, candidate: str, language: str | None) -> bool:
     if set(_NUMBER.findall(original)) != set(_NUMBER.findall(candidate)):
         return False
     return language != "en" or bool(_ENGLISH_NEGATION.search(original)) == bool(_ENGLISH_NEGATION.search(candidate))
@@ -194,7 +198,7 @@ class OpenAIReconstructor:
         except ValidationError:
             raise ReconstructionResponseError("OpenAI returned inconsistent reconstruction data.") from None
 
-        if any(not _preserves_literal_details(original, item.proposed_sentence, utterance.language)
+        if any(not preserves_literal_details(original, item.proposed_sentence, utterance.language)
                for item in result.suggestions):
             return _ask_to_repeat(original)
         return result

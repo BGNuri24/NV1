@@ -221,6 +221,51 @@ If Silero is unavailable, add `--vad energy` for a local RMS detector and adjust
 4. Confirm a non-sensitive sentence, stay silent through both playbacks and the return to listening, and check that playback starts no new attempt. Repeat several times, including rejection and confirmation expiry.
 5. Press **Escape** while idle in an enabled session, mid-utterance, and at the decision prompt on separate attempts. Confirm the microphone stays off after each cancellation and that no cancelled candidate reaches the speakers. Press **Enter** from the microphone-off prompt to verify manual capture.
 
+## Use and manage personalization (Stage 7)
+
+NV1 uses retrieval-based personalization. It selects relevant text from an optional local JSON profile when reconstructing a new utterance. The model uses the current transcript as the primary evidence.
+
+```powershell
+$StagePython = '.\.venv311\Scripts\python.exe'
+& $StagePython main.py profile init
+notepad .nv1-personal\profile.json
+& $StagePython main.py profile validate
+& $StagePython main.py profile show
+```
+
+Run `init` once. The profile starts disabled. Edit the UTF-8 JSON while the communication app is closed. You can set `preferred_language` to a two-letter language code or `"auto"`, set `voice` and `voice_speed`, and add strings to `frequent_words`, `names`, `custom_vocabulary`, and `common_expressions`. Under `accessibility` you can set `confirmation_seconds`, `gesture_sensitivity`, `silence_seconds`, and `mic_gain`. Use `null` for preferences that should use the existing defaults. You can edit or remove individual `confirmed_examples` or clear them by setting that list to `[]`.
+
+```powershell
+& $StagePython main.py profile enable --learn --share-context
+```
+
+Each `enable` command sets the permissions for the enabled profile. Use `--learn` to save the transcript and exact candidate locally after confirmed speaker playback completes. Use `--share-context` to include relevant profile text in future OpenAI reconstruction requests. Use either flag independently, or omit both to apply only local preferences. Start the communication app with `--personalize` to use the enabled profile on that run. Explicit communication flags take precedence over profile preferences, followed by existing environment settings and defaults.
+
+Only relevant vocabulary and confirmed text pairs can be shared, subject to the existing reconstruction cloud consent. Each request includes at most three pairs, six hints, and 1,200 UTF-8 bytes of personalization context. The full profile stays on the PC. The app stores up to 250 text pairs, with a 512 KiB profile limit. It skips automatic learning for pairs containing a field over 1,000 characters. The profile uses plaintext JSON in a Git-ignored directory. Learning stores text pairs. Raw audio and camera frames remain ephemeral.
+
+```powershell
+& $StagePython main.py profile disable
+& $StagePython main.py profile delete --yes
+```
+
+`disable` keeps the saved data and revokes learning and sharing. `delete` removes the profile file and any leftover temporary profile writes. Both take effect for subsequent retrieval and learning. Restart the communication app to reload startup preferences. Text already sent for cloud reconstruction is subject to the provider's data controls. [OpenAI API data controls](https://developers.openai.com/api/docs/guides/your-data)
+
+### Demonstration
+
+1. Create and enable the profile with `--learn --share-context`. Set up the Stage 6 AirPods and camera variables, then run the command below. Enable automatic listening with **A**, then **Enter**.
+
+```powershell
+& $StagePython main.py communicate --input $AirPodsMic --private $AirPodsOut --public $ComputerOut --camera $CameraIndex --language en --cloud-consent --reconstruction-consent --tts-consent --personalize
+```
+
+2. Use a non-sensitive fragmented phrase such as **“cof mi.”** If the AirPods preview is **“Coffee with milk,”** approve it. If it differs from your intent, reject it and try again. After a successful delivery, inspect `profile show` in another terminal to verify the actual recognized text and approved sentence.
+3. Try a similar fragmented phrase and listen for the intended interpretation. Then say something explicit and different, such as **“Coffee without milk,”** and verify the preview preserves the new meaning. Reject any wrong preview. Reopen `profile show` and check that rejected previews did not create pairs. The provider may resolve ambiguous speech differently between runs.
+4. To reproduce the effect without audio devices or cloud access, run the following mocked reconstruction test. It checks that the same fragment receives a useful retrieved example and that a conflicting example cannot replace an explicit quantity in the current input.
+
+```powershell
+& $StagePython -m unittest tests.test_stage7_personalization.ProfileTests.test_retrieved_example_changes_mock_reconstruction_but_current_input_keeps_priority -v
+```
+
 ## Bluetooth troubleshooting
 
 - **AirPods show up only as WDM-KS or are absent.** A hands-free driver entry can appear before Windows exposes an active WASAPI endpoint. Check that the AirPods are connected in Bluetooth settings and visible under both **Input** and **Output** in **Settings → System → Sound**. Run `list` again from a fresh process. If the audio endpoints still fail to appear, remove the AirPods in Bluetooth settings, pair again, and check for updated Bluetooth and audio drivers from the PC manufacturer. [Microsoft Bluetooth audio troubleshooting](https://support.microsoft.com/en-us/windows/hardware/audio/fix-sound-or-audio-problems-in-windows)
