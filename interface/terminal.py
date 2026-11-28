@@ -21,6 +21,8 @@ from config import (
 )
 from core.workflow import CommunicationWorkflow, Confirmation, Decision, State
 from interface.gesture_controls import GestureControls, GestureDecision, calibrate
+from personalization.profile import Profile, ProfileError, ProfileStore
+from personalization.retrieval import Personalization
 from vision.camera import CameraError, LocalCamera, add_camera_options
 from vision.gestures import MAX_GAP
 
@@ -101,6 +103,8 @@ class WindowsKeyboard:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="NV1 speech with keyboard or webcam confirmation")
     add_camera_options(parser)
+    parser.set_defaults(gesture_sensitivity=None)
+    parser.add_argument("--personalize", action="store_true", help="Use the enabled local profile for this run.")
     parser.add_argument("--input", help="Exact WASAPI microphone name.")
     parser.add_argument("--private", help="Exact WASAPI AirPods output name.")
     parser.add_argument("--public", help="Exact WASAPI computer speaker name.")
@@ -108,15 +112,15 @@ def _parser() -> argparse.ArgumentParser:
     defaults = ListeningSettings()
     parser.add_argument("--vad", choices=("silero", "energy"), default="silero", help="Local speech detector.")
     parser.add_argument("--vad-model", type=Path, default=VAD_MODEL, help="Path to the local Silero ONNX model.")
-    parser.add_argument("--silence-seconds", type=float, default=defaults.silence_seconds, help="Pause that ends speech.")
+    parser.add_argument("--silence-seconds", type=float, help="Pause that ends speech (default 2.5 s).")
     parser.add_argument("--min-speech-seconds", type=float, default=defaults.min_speech_seconds, help="Speech to trigger recording.")
     parser.add_argument("--pre-roll-seconds", type=float, default=defaults.pre_roll_seconds, help="Audio to keep before speech.")
-    parser.add_argument("--mic-gain", type=float, default=defaults.gain, help="Capture gain for automatic listening.")
+    parser.add_argument("--mic-gain", type=float, help="Capture gain for automatic listening (default 1.0).")
     parser.add_argument("--max-utterance-seconds", type=float, default=defaults.max_seconds, help="Automatic clip duration limit.")
     parser.add_argument("--speech-threshold", type=float, default=defaults.threshold, help="Silero score threshold.")
     parser.add_argument("--energy-floor", type=float, default=defaults.energy_floor, help="Minimum RMS for the energy detector.")
     parser.add_argument("--resume-delay-seconds", type=float, default=defaults.resume_delay_seconds, help="Pause before reopening the mic.")
-    parser.add_argument("--confirm-seconds", type=float, default=30, help="Decision window in seconds (default 30).")
+    parser.add_argument("--confirm-seconds", type=float, help="Decision window in seconds (default 30).")
     parser.add_argument("--language", help="Transcription language, such as en or auto.")
     parser.add_argument("--tts-model", help="OpenAI Realtime model for speech synthesis.")
     parser.add_argument("--tts-voice", help="Built-in OpenAI synthetic voice.")
@@ -229,10 +233,33 @@ def _run(
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
+        personalization = None
+        preferences = Profile()
+        if args.personalize:
+            store = ProfileStore()
+            try:
+                profile = store.read()
+            except ProfileError as exc:
+                print(exc, file=sys.stderr)
+                profile = None
+            if profile is not None and profile.enabled:
+                preferences = profile
+                personalization = Personalization(store)
+                print("Personalization active for this run. Local profile permissions govern learning and sharing.")
+            else:
+                print("Personalization off. Use profile init and profile enable to configure it.")
+
+        accessibility = preferences.accessibility
+        silence = args.silence_seconds if args.silence_seconds is not None else accessibility.silence_seconds
+        gain = args.mic_gain if args.mic_gain is not None else accessibility.mic_gain
+        confirmation = args.confirm_seconds if args.confirm_seconds is not None else accessibility.confirmation_seconds
+        sensitivity = args.gesture_sensitivity if args.gesture_sensitivity is not None else accessibility.gesture_sensitivity
+        defaults = ListeningSettings()
         validate_record_seconds(args.seconds)
         listening = ListeningSettings(
-            silence_seconds=args.silence_seconds, min_speech_seconds=args.min_speech_seconds,
-            pre_roll_seconds=args.pre_roll_seconds, gain=args.mic_gain, max_seconds=args.max_utterance_seconds,
+            silence_seconds=silence if silence is not None else defaults.silence_seconds,
+            min_speech_seconds=args.min_speech_seconds, pre_roll_seconds=args.pre_roll_seconds,
+            gain=gain if gain is not None else defaults.gain, max_seconds=args.max_utterance_seconds,
             threshold=args.speech_threshold, energy_floor=args.energy_floor, resume_delay_seconds=args.resume_delay_seconds,
         )
 
@@ -242,18 +269,21 @@ def main(argv: list[str] | None = None) -> int:
             return SileroVad(args.vad_model, listening.threshold)
 
         transcriber = OpenAITranscriber(TranscriptionSettings.load(
-            language=args.language, cloud_consent=args.cloud_consent,
+            language=args.language if args.language is not None else preferences.preferred_language,
+            cloud_consent=args.cloud_consent,
         ))
         reconstructor = OpenAIReconstructor(ReconstructionSettings.load(cloud_consent=args.reconstruction_consent))
         synthesizer = OpenAISynthesizer(SynthesisSettings.load(
-            model=args.tts_model, voice=args.tts_voice, speed=args.tts_speed,
+            model=args.tts_model, voice=args.tts_voice if args.tts_voice is not None else preferences.voice,
+            speed=args.tts_speed if args.tts_speed is not None else preferences.voice_speed,
             timeout_seconds=args.tts_timeout, cloud_consent=args.tts_consent,
         ))
         audio = AudioSession(AudioSettings.load(
             microphone=args.input, private_output=args.private, public_output=args.public,
         ))
         workflow = CommunicationWorkflow(
-            audio, transcriber, reconstructor, synthesizer, confirmation_seconds=args.confirm_seconds,
+            audio, transcriber, reconstructor, synthesizer,
+            confirmation_seconds=confirmation if confirmation is not None else 30, personalization=personalization,
         )
         keyboard = WindowsKeyboard()
         print(f"Microphone: {audio.microphone().label}")
@@ -263,7 +293,7 @@ def main(argv: list[str] | None = None) -> int:
         with ExitStack() as resources:
             controls = None
             if args.camera is not None:
-                settings = GestureSettings(args.camera, args.face_model, args.gesture_sensitivity)
+                settings = GestureSettings(args.camera, args.face_model, sensitivity if sensitivity is not None else 1.0)
                 try:
                     camera = resources.enter_context(LocalCamera(settings))
                     controls = GestureControls(camera, calibrate(camera))

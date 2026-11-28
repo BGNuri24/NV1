@@ -89,3 +89,11 @@ After private playback, the terminal arms a fresh movement tracker for the exist
 The terminal enables automatic listening on an explicit command and keeps it enabled across completed interactions. Each turn enters `LISTENING` from `IDLE`. The selected WASAPI microphone opens on the main thread under the shared stream lock. A bounded queue feeds 32 ms frames to the local Silero classifier or the explicitly selected adaptive RMS fallback. On sustained speech evidence, the workflow moves to `RECORDING` and retains a bounded pre-roll. A silence duration or clip limit ends capture.
 
 Capture closes before transcription. The microphone stays closed throughout reconstruction, synthesis, playback and the decision window. Before a new turn, the terminal waits through a playback guard interval and the capture path resets the detector, queue and pre-roll. Escape cancels the attempt and disables automatic listening. Playback still requires the existing candidate-scoped decision.
+
+## Stage 7 local personalization
+
+`main.py profile` manages a Git-ignored versioned JSON profile. The communication app loads startup preferences only when the user opts in and the profile is enabled. Learning and cloud context sharing have independent permissions. Runtime reads recheck these permissions, so disablement or deletion affects subsequent operations. A lock and atomic replace protect application-managed profile updates.
+
+Before reconstruction, local retrieval compares the current transcript with saved examples and vocabulary. It filters conflicting literal details, ranks matches, and applies a small UTF-8 byte budget. It attaches selected text to the existing reconstruction context fields. The transcript and current-language evidence keep priority. The cloud adapter still requires reconstruction consent.
+
+After a candidate passes the existing confirmation gate and public playback completes, learning can save the raw transcript text and the exact selected sentence. Rejection, expiry, cancellation and delivery failures leave learning untouched. The storage layer receives transcript and sentence strings. Audio and camera frames follow the existing ephemeral paths.
