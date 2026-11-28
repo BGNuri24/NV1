@@ -30,7 +30,7 @@ from personalization.retrieval import Personalization
 from vision.airpods_bridge import paired_airpods_address
 from vision.airpods_motion import AirPodsMotion
 from vision.camera import CameraError, LocalCamera
-from vision.gestures import MAX_GAP, AirPodsGestureTracker, Gesture, GestureTracker, Phase, Pose
+from vision.gestures import MAX_GAP, Gesture, GestureTracker, Phase, Pose
 
 BUTTONS_LABEL = "Offline test · decide with the Confirm and Reject buttons"
 MOTION_LABEL = "Offline test · decide with an AirPods nod or shake"
@@ -224,9 +224,12 @@ def _calibrate_motion(motion, stop, notify, *, max_neutral=20.0) -> GestureContr
     return controls
 
 
-def _gesture_step(expected: Decision, phase: Phase, axis: Gesture, sign: int) -> MotionStep:
+def _gesture_step(expected: Decision, phase: Phase, axis: Gesture, sign: int, *, gentle=False) -> MotionStep:
     nod = expected is Decision.CONFIRM
-    number, title = (4, "Try a nod") if nod else (5, "Try a shake")
+    number, title = (1, "Try a nod") if nod else (2, "Try a shake")
+    if gentle:
+        instruction = "Give one natural nod." if nod else "Shake gently from one side toward the other."
+        return MotionStep(number, title, "Let your head rest briefly." if phase is Phase.CENTER else instruction)
     detail = "Down → Up → Straight ahead" if nod else "Left → Right → Straight ahead"
     if phase is Phase.CENTER:
         instruction = "Look straight ahead and hold still."
@@ -250,13 +253,8 @@ def _motion_prompt(controls: GestureControls) -> str:
     if tracker.phase is Phase.CENTER:
         return "Hold your head still for a moment."
     if tracker.phase is Phase.READY:
-        return "Ready · Nod to confirm or shake to skip"
-    if tracker.phase is Phase.FIRST:
-        return "Keep moving, then reverse direction."
-    if tracker.phase is Phase.RETURN:
-        return "Return to your starting position."
-    decision = Decision.CONFIRM if tracker.axis is Gesture.NOD else Decision.REJECT
-    return _gesture_step(decision, tracker.phase, tracker.axis, tracker.sign).instruction
+        return "Ready · Nod to speak, shake to skip"
+    return "Reading your head movement…"
 
 
 def _test_airpods_motion(settings: MotionSettings, stop, notify, *, source=None, show_step=None) -> bool:
@@ -264,20 +262,19 @@ def _test_airpods_motion(settings: MotionSettings, stop, notify, *, source=None,
     if stop.is_set():
         return False
     if show_step is not None:
-        show_step(_gesture_step(Decision.CONFIRM, Phase.CENTER, Gesture.NOD, 1))
+        show_step(_gesture_step(Decision.CONFIRM, Phase.CENTER, Gesture.NOD, 1, gentle=source is not None))
     with (AirPodsMotion(settings) if source is None else nullcontext(source)) as motion:
-        calibration_options = {"max_neutral": 6.0} if source is not None else {}
-        controls = _calibrate_motion(motion, stop, notify, **calibration_options)
+        controls = (_calibrate_motion(motion, stop, notify) if source is None else
+                    GestureControls(source, source.gesture_tracker(settings.sensitivity),
+                                    notice=notify, recover_tracking=True))
         if controls is None:
             return False
-        if source is not None:
-            controls.tracker = AirPodsGestureTracker(settings.sensitivity)
-            controls.recover_tracking = True
         missing = {Decision.CONFIRM: "nod", Decision.REJECT: "shake"}
         deadline = monotonic() + 45
         token = Confirmation(uuid4(), uuid4(), deadline)
         last_step = None
-        notify("Nod now. Tilt your head down, tilt up past straight ahead, then return to center.")
+        notify("Give one natural nod." if source is not None else
+               "Nod now. Tilt your head down, tilt up past straight ahead, then return to center.")
         controls.arm(token)
         try:
             while not stop.is_set() and monotonic() < deadline:
@@ -291,13 +288,14 @@ def _test_airpods_motion(settings: MotionSettings, stop, notify, *, source=None,
                             continue
                         notify(f"Detected {('nod' if event.decision is Decision.CONFIRM else 'shake')} while expecting "
                                f"a {missing[expected]}. Face forward and retry the test. "
-                               "Use Recalibrate AirPods if the directions are still mixed up.")
+                               "Use Calibrate AirPods if the directions are still mixed up.")
                         return False
                     missing.pop(expected)
                     if not missing:
                         notify("Nod and shake detected. AirPods nod / shake is selected for your next session.")
                         return True
-                    notify("Nod detected. Pause facing forward, then turn left, turn right and face forward again.")
+                    notify("Nod detected. Give one gentle shake." if source is not None else
+                           "Nod detected. Pause facing forward, then turn left, turn right and face forward again.")
                     deadline = monotonic() + 45
                     token = Confirmation(uuid4(), uuid4(), deadline)
                     controls.arm(token)
@@ -310,7 +308,8 @@ def _test_airpods_motion(settings: MotionSettings, stop, notify, *, source=None,
                     controls.arm(token)
                 if show_step is not None:
                     tracker = controls.tracker
-                    step = _gesture_step(next(iter(missing)), tracker.phase, tracker.axis, tracker.sign)
+                    step = _gesture_step(next(iter(missing)), tracker.phase, tracker.axis, tracker.sign,
+                                         gentle=source is not None)
                     if step != last_step:
                         show_step(step)
                         last_step = step
@@ -377,7 +376,7 @@ def _session(options: SessionOptions, manual: bool, decisions, events, stop, neu
         calibration = None
         if options.motion is not None and stem_mode is None and not stop.is_set():
             if motion_source is not None:
-                tracker = AirPodsGestureTracker(options.motion.sensitivity)
+                tracker = motion_source.gesture_tracker(options.motion.sensitivity)
                 controls = GestureControls(motion_source, tracker, notice=notify, recover_tracking=True)
                 stack.callback(controls.disarm)
             else:
@@ -487,15 +486,16 @@ def worker(requests, decisions, events, stop) -> None:
                         motion_context.close()
                         motion_bridge = None
                         motion_bridge = motion_context.enter_context(
-                            guided_motion(settings, address, decisions, stop, events)
+                            guided_motion(settings, address, stop, events)
                         )
+                        passed = True  # The demonstrated gestures already passed the same detector.
                     else:
                         motion_bridge.start()
-                    motion_bridge.source.settings = settings
-                    passed = _test_airpods_motion(
-                        settings, stop, motion_status, source=motion_bridge.source,
-                        show_step=lambda step: events.put(("motion_step", step)),
-                    )
+                        motion_bridge.source.settings = settings
+                        passed = _test_airpods_motion(
+                            settings, stop, motion_status, source=motion_bridge.source,
+                            show_step=lambda step: events.put(("motion_step", step)),
+                        )
                     motion_verified = passed and not stop.is_set()
                     if motion_verified:
                         events.put(("airpods_motion_ready", None))
@@ -537,7 +537,7 @@ def worker(requests, decisions, events, stop) -> None:
                 if data.motion is not None and motion_setup_attempted:
                     try:
                         if not motion_verified or motion_bridge is None:
-                            raise RuntimeError("Finish Test AirPods motion in Devices to enable gestures.")
+                            raise RuntimeError("Finish Calibrate AirPods in Devices to enable gestures.")
                         if paired_airpods_address(data.audio.private_output) != motion_bridge.address:
                             raise RuntimeError("Select the calibrated AirPods as Private output in Devices.")
                         motion_bridge.start()

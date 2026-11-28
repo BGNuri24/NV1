@@ -444,7 +444,7 @@ class OfflineSessionTests(unittest.TestCase):
 
     def test_airpods_gestures_decide_private_previews_after_tracking_resumes(self):
         settings = MotionSettings()
-        source = CalibratedAirPodsMotion(settings)
+        source = CalibratedAirPodsMotion(settings, pitch_range=11.0, yaw_range=12.0)
         source.collect(False)
         pitch_rest, yaw_rest = 14, -9
         batch = []
@@ -457,7 +457,7 @@ class OfflineSessionTests(unittest.TestCase):
                     source.publish_batch(tuple(batch))
                     batch.clear()
                 sleep(0.02)
-        
+
         def flush():
             source.publish_batch(tuple(batch))
             batch.clear()
@@ -470,8 +470,12 @@ class OfflineSessionTests(unittest.TestCase):
             sleep(0.38)
             hold(pitch=-19)
             hold(seconds=0.8)
-            hold(yaw=20)
-            hold(yaw=-20)
+            # A held glance with normal sensor jitter also leaves this preview private.
+            for pitch in (14, 14.2, 13.9, 14.1):
+                hold(pitch=pitch, seconds=0.12)
+            hold(seconds=0.45)
+            hold(yaw=10)
+            hold(yaw=-5)
             hold(seconds=0.4)
             flush()
 
@@ -479,8 +483,8 @@ class OfflineSessionTests(unittest.TestCase):
             nonlocal pitch_rest, yaw_rest
             pitch_rest, yaw_rest = -12, 8
             hold(seconds=1.95)
-            hold(pitch=19)
-            hold(pitch=-19)
+            for pitch in (3, 6, 8, 10, 8, 6, 3):
+                hold(pitch=pitch, seconds=0.06)
             hold(seconds=0.4)
             flush()
 
@@ -662,9 +666,8 @@ class OfflineSessionTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("customtkinter"), "dashboard extra is unavailable")
 class OfflineDashboardTests(unittest.TestCase):
-    def test_calibration_window_keeps_stage_visible_during_capture(self):
+    def test_calibration_window_guides_demo_without_capture_clicks(self):
         from tkinter import TclError
-        from uuid import uuid4
 
         from interface.airpods_calibration import MotionStep
         from interface.dashboard import Dashboard
@@ -691,22 +694,19 @@ class OfflineDashboardTests(unittest.TestCase):
         app.events.put(("finished", "devices"))
         poll()
         app._test_airpods_motion()
-        token = uuid4()
-        app.events.put(("motion_step", MotionStep(2, "Chin down", "Tilt down a little.", capture=token)))
+        app.events.put(("motion_step", MotionStep(1, "Keep nodding", "Nod yes several times at a comfortable pace.")))
         poll()
         guide = app.motion_guide
-        self.assertEqual(guide.step.cget("text"), "Step 2 of 5")
-        guide.primary.invoke()
-        self.assertEqual(app.decisions.get_nowait(), ("capture_motion_pose", token))
-        self.assertEqual(guide.step.cget("text"), "Step 2 of 5")
-        self.assertIn("Hold still", guide.instruction.cget("text"))
+        self.assertEqual(guide.step.cget("text"), "Step 1 of 2")
+        self.assertIn("Nod yes several times", guide.instruction.cget("text"))
+        self.assertTrue(app.decisions.empty())
         self.assertEqual(guide.primary.winfo_manager(), "")
 
-        app.events.put(("motion_step", MotionStep(5, "Try a shake", "Turn your head left.")))
+        app.events.put(("motion_step", MotionStep(2, "Keep shaking", "Shake your head no several times.")))
         app.events.put(("airpods_motion_ready", None))
         app.events.put(("finished", "motion_setup"))
         poll()
-        self.assertEqual(guide.step.cget("text"), "Step 5 of 5")
+        self.assertEqual(guide.step.cget("text"), "Step 2 of 2")
         self.assertEqual(guide.heading.cget("text"), "AirPods gestures ready")
         self.assertEqual(guide.primary.cget("text"), "Start listening")
         app.mic.set("Microphone Array")

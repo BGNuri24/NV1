@@ -17,7 +17,7 @@ from time import monotonic
 
 from config import MotionSettings
 from vision.camera import CameraError
-from vision.gestures import MAX_GAP, Pose
+from vision.gestures import MAX_GAP, AirPodsGestureTracker, Pose
 
 _PACKET = struct.Struct("<6d")
 FIRST_SAMPLE_SECONDS = 5.0
@@ -142,9 +142,14 @@ class CalibratedAirPodsMotion(AirPodsMotion):
     # a few hundred milliseconds old on arrival. Gaps between samples still use MAX_GAP.
     max_age = SAMPLE_MAX_AGE
 
-    def __init__(self, settings: MotionSettings):
+    def __init__(self, settings: MotionSettings, *, pitch_range: float = 16.0, yaw_range: float = 18.0):
         super().__init__(settings)
+        self.pitch_range = pitch_range
+        self.yaw_range = yaw_range
         self.samples: deque[MotionSample] = deque(maxlen=32)
+
+    def gesture_tracker(self, sensitivity: float) -> AirPodsGestureTracker:
+        return AirPodsGestureTracker(sensitivity, pitch_range=self.pitch_range, yaw_range=self.yaw_range)
 
     def _discard_samples(self):
         super()._discard_samples()

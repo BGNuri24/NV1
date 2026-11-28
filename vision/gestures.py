@@ -1,5 +1,6 @@
 """Calibrated temporal head movements. All timestamps are monotonic seconds."""
 
+from collections import deque
 from dataclasses import dataclass
 from enum import Enum, auto
 from math import isfinite
@@ -138,16 +139,39 @@ class GestureTracker:
 
 
 class AirPodsGestureTracker(GestureTracker):
-    """Set a stable reference for the current preview in the calibrated AirPods axes."""
+    """Recognize a smooth nod or a side-to-side shake in the calibrated AirPods axes."""
 
-    def __init__(self, sensitivity: float) -> None:
-        self.rest = Calibration(max_neutral=30.0, hold_seconds=0.5)
+    def __init__(self, sensitivity: float, *, pitch_range: float = 16.0, yaw_range: float = 18.0) -> None:
+        self.rest = Calibration(max_neutral=30.0, hold_seconds=0.30)
         super().__init__(Pose(0, 0, 0), sensitivity, movement_seconds=4.0)
+        self.pitch_threshold = max(5.5, min(9.5, pitch_range * 0.55) / sensitivity)
+        self.yaw_threshold = max(6.5, min(11.0, yaw_range * 0.60) / sensitivity)
 
     def reset(self) -> None:
         super().reset()
         self.rest.samples.clear()
         self.resting_pose: Pose | None = None
+        self._discard_movement()
+
+    def _discard_movement(self) -> None:
+        self.phase = Phase.CENTER
+        self.held_since = None
+        self.peak = 0.0
+        self.nod_samples: deque[tuple[float, float]] = deque()
+        self.center_again_since: float | None = None
+
+    def _paused_nod(self, at: float, movement: float) -> bool:
+        if movement < 0.70:
+            self.nod_samples.clear()
+            return False
+        self.nod_samples.append((at, movement))
+        cutoff = at - 0.24
+        while len(self.nod_samples) > 1 and self.nod_samples[1][0] <= cutoff:
+            self.nod_samples.popleft()
+        if self.nod_samples[0][0] > cutoff:
+            return False
+        angles = [angle for _, angle in self.nod_samples]
+        return (max(angles) - min(angles)) * self.pitch_threshold < 0.60
 
     def _relative(self, pose: Pose) -> Pose:
         center = self.resting_pose
@@ -170,4 +194,65 @@ class AirPodsGestureTracker(GestureTracker):
             if self.resting_pose is not None:
                 self.phase = Phase.READY
             return None
-        return super().update(at, self._relative(pose))
+        self.last = at
+        relative = self._relative(pose)
+        pitch = relative.pitch / self.pitch_threshold
+        yaw = relative.yaw / self.yaw_threshold
+        centered = abs(pitch) <= 0.43 and abs(yaw) <= 0.49
+        if not relative.facing_camera() or abs(relative.roll) > 13:
+            self._discard_movement()
+            return None
+        if self.phase is Phase.CENTER:
+            if self._held(centered, at, 0.14):
+                self.phase = Phase.READY
+                self.held_since = None
+            return None
+        if self.phase is Phase.READY:
+            if max(abs(pitch), abs(yaw)) < 0.60:
+                return None
+            self.axis = Gesture.NOD if abs(pitch) > abs(yaw) else Gesture.SHAKE
+            dominant = pitch if self.axis is Gesture.NOD else yaw
+            self.sign = 1 if dominant > 0 else -1
+            self.started = at
+            self.phase = Phase.FIRST
+
+        movement, cross = (pitch, yaw) if self.axis is Gesture.NOD else (yaw, pitch)
+        movement *= self.sign
+        elapsed = at - self.started
+        if abs(cross) > max(0.52, abs(movement) * 0.65) or elapsed > (1.25 if self.axis is Gesture.NOD else 2.5):
+            self._discard_movement()
+            return None
+        self.peak = max(self.peak, movement)
+        paused_nod = self.axis is Gesture.NOD and self._paused_nod(at, movement)
+        if self.phase is Phase.RETURN and paused_nod:
+            # A held tilt cannot be a single nod. A clear opposite movement can still complete it.
+            self.phase = Phase.OPPOSITE
+            self.held_since = None
+        if self.phase is Phase.FIRST:
+            if self._held(movement >= 1.0, at, 0.04):
+                self.phase = Phase.RETURN if self.axis is Gesture.NOD else Phase.OPPOSITE
+                self.held_since = None
+            elif movement < 0.45:
+                self._discard_movement()
+        elif self.phase is Phase.OPPOSITE:
+            if self.axis is Gesture.SHAKE:
+                if self._held(movement <= -0.42 and self.peak - movement >= 1.55, at, 0.04):
+                    return self._finish(at)
+            elif self._held(movement <= -0.75, at, 0.06):
+                self.phase = Phase.RETURN
+                self.held_since = None
+            elif not centered:
+                self.center_again_since = None
+            elif self.center_again_since is None:
+                self.center_again_since = at
+            elif at - self.center_again_since >= 0.14:
+                self._discard_movement()
+        elif self._held(centered, at, 0.10) and elapsed >= 0.18:
+            return self._finish(at)
+        return None
+
+    def _finish(self, at: float) -> Gesture:
+        detected = self.axis
+        self.cooldown_until = at + 1.2
+        self.reset()
+        return detected

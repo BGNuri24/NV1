@@ -1,24 +1,26 @@
 import struct
 import unittest
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
-from math import radians, sin, cos
+from math import cos, pi, radians, sin
 from queue import Queue
 from threading import Event
 from unittest.mock import Mock, patch
-from uuid import uuid4
 
 import numpy as np
 
 from config import AudioSettings, ListeningSettings, MotionSettings
 from core.workflow import Decision
-from interface.airpods_calibration import CalibratedMotionBridge, MotionStep, _capture, _forward_motion
+from interface.airpods_calibration import CalibratedMotionBridge, _forward_motion, guided_motion
 from interface.dashboard_runtime import SessionOptions, _gesture_step, worker
 from scripts import probe_airpods_motion as probe
 from vision import airpods_bridge as bridge
 from vision.gestures import Calibration, Gesture, Phase, Pose
 from vision.airpods_motion import MotionSample
-from vision.airpods_pose import SENSOR_HEADER, WearerAxes, motion_quaternion, motion_samples, stable_orientation
+from vision.airpods_pose import (
+    SENSOR_HEADER, OrientationSample, WearerAxes, motion_quaternion, motion_samples, repeated_direction,
+    stable_orientation,
+)
 
 
 PAYLOAD = b"\x01" + bytes(8) + b"\x03" + bytes(10) + struct.pack("<3h", 1000, 0, 0) + bytes(32)
@@ -127,7 +129,11 @@ class AirPodsTransportTests(unittest.TestCase):
 
 class InAppCalibrationTests(unittest.TestCase):
     def test_calibrated_bridge_restarts_a_stopped_reader_and_discards_old_motion(self):
-        motion = CalibratedMotionBridge(0x0123456789AB, object(), MotionSettings(), Queue())
+        axes = Mock(pitch_range=9.0, yaw_range=11.0)
+        motion = CalibratedMotionBridge(0x0123456789AB, axes, MotionSettings(), Queue())
+        tracker = motion.source.gesture_tracker(1.0)
+        self.assertAlmostEqual(tracker.pitch_threshold, 5.5)
+        self.assertAlmostEqual(tracker.yaw_threshold, 6.6)
         with patch("interface.airpods_calibration._forward_motion") as forward:
             motion.start()
             motion.reader.join(timeout=2)
@@ -172,59 +178,52 @@ class InAppCalibrationTests(unittest.TestCase):
         source.fail.assert_not_called()
         self.assertEqual(closed, ["initial", address])
 
-    def test_retry_accepts_only_the_current_pose_request(self):
-        decisions, stop = Queue(), Event()
-        emitted = []
-        stale = uuid4()
-        orientation = object()
-        step = MotionStep(2, "Chin down", "Tilt your head down a little.")
+    def test_two_step_calibration_learns_from_repetitions_without_a_pause(self):
+        stop, events = Event(), Queue()
+        neutral = np.array([0., 0., 0., 1.])
+        nod = [9 * (1 - cos(2 * pi * index / 27)) / 2 for index in range(108)]
+        shake = [10 * sin(2 * pi * index / 32) for index in range(128)]
+        captures = iter([(0, [0]), (0, nod), (1, shake)])
 
-        def receive(event):
-            emitted.append(event)
-            name, value = event
-            if name == "motion_step" and value.capture is not None:
-                decisions.put(("capture_motion_pose", stale))
-                decisions.put(("capture_motion_pose", value.capture))
+        def samples(_pipe, _stop, _until, trace, *, check=None):
+            axis, angles = next(captures)
+            for index, degrees in enumerate(angles):
+                angle = radians(degrees) / 2
+                quaternion = np.zeros(4)
+                quaternion[axis] = sin(angle)
+                quaternion[-1] = cos(angle)
+                trace.append(OrientationSample(index * 20_000_000, quaternion))
+                if (result := check(trace)) is not None:
+                    return result
+            return None
 
-        events = Mock()
-        events.put.side_effect = receive
-        with patch("interface.airpods_calibration.read_frames", return_value=()) as drain, \
-                patch("interface.airpods_calibration.read_pose",
-                      side_effect=((None, "Hold still."), (orientation, None))):
-            self.assertIs(_capture(object(), step, decisions, stop, events), orientation)
-        self.assertEqual(drain.call_count, 2)
-        self.assertTrue(decisions.empty())
-        tokens = [value.capture for _, value in emitted if value.capture is not None]
-        self.assertEqual(len(set(tokens)), 2)
-        self.assertEqual([value.number for _, value in emitted], [2] * 4)
-        self.assertEqual(emitted[2][1].detail, "Hold still.")
+        with patch("interface.airpods_calibration.motion_pipe", return_value=nullcontext()), \
+                patch("interface.airpods_calibration._read_samples", side_effect=samples), \
+                patch("interface.airpods_calibration.CalibratedMotionBridge") as bridge_class:
+            with guided_motion(MotionSettings(), 1234, stop, events) as calibrated:
+                self.assertIs(calibrated, bridge_class.return_value)
+        self.assertEqual([step.title for _, step in events.queue], ["Keep nodding", "Keep shaking"])
+        axes = bridge_class.call_args.args[1]
+        self.assertTrue(8.0 <= axes.pitch_range <= 9.0)
+        self.assertTrue(9.0 <= axes.yaw_range <= 10.0)
+        self.assertTrue(np.allclose(axes.neutral, neutral))
 
-    def test_invalid_tilt_retries_the_same_pose(self):
-        decisions, stop = Queue(), Event()
-        prompt = MotionStep(2, "Chin down", "Tilt down a little.")
-        rendered = []
-
-        def receive(event):
-            _, step = event
-            rendered.append(step)
-            if step.capture:
-                decisions.put(("capture_motion_pose", step.capture))
-
-        events = Mock()
-        events.put.side_effect = receive
-        accept = Mock(side_effect=(ValueError("Tilt farther down."), "validated"))
-        with patch("interface.airpods_calibration.read_pose", side_effect=(("flat", None), ("tilted", None))):
-            self.assertEqual(_capture(object(), prompt, decisions, stop, events, accept=accept), "validated")
-        self.assertEqual(rendered[2].number, 2)
-        self.assertEqual(rendered[2].detail, "Tilt farther down.")
+    def test_a_single_movement_and_repetitions_split_by_a_gap_do_not_teach_an_axis(self):
+        neutral = np.array([0., 0., 0., 1.])
+        cycle = [radians(12 * sin(2 * pi * index / 40)) / 2 for index in range(41)]
+        samples = [OrientationSample(index * 20_000_000, np.array([sin(angle), 0., 0., cos(angle)]))
+                   for index, angle in enumerate(cycle)]
+        with_gap = samples + [replace(sample, timestamp_ns=sample.timestamp_ns + 1_500_000_000) for sample in samples]
+        self.assertIsNone(repeated_direction(neutral, samples, side_to_side=True))
+        self.assertIsNone(repeated_direction(neutral, with_gap, side_to_side=True))
 
     def test_gesture_instruction_tracks_current_direction(self):
         nod = _gesture_step(Decision.CONFIRM, Phase.OPPOSITE, Gesture.NOD, 1)
         shake = _gesture_step(Decision.REJECT, Phase.OPPOSITE, Gesture.SHAKE, 1)
-        self.assertEqual((nod.number, nod.instruction), (4, "Now tilt your head up."))
-        self.assertEqual((shake.number, shake.instruction), (5, "Now turn right."))
+        self.assertEqual((nod.number, nod.instruction), (1, "Now tilt your head up."))
+        self.assertEqual((shake.number, shake.instruction), (2, "Now turn right."))
         centered = _gesture_step(Decision.REJECT, Phase.RETURN, Gesture.SHAKE, 1)
-        self.assertEqual((centered.number, centered.instruction), (5, "Look straight ahead."))
+        self.assertEqual((centered.number, centered.instruction), (2, "Look straight ahead."))
 
     def test_final_left_turned_pose_cannot_become_center(self):
         calibration = Calibration(max_neutral=6.0)
@@ -263,19 +262,15 @@ class InAppCalibrationTests(unittest.TestCase):
         with patch("interface.dashboard_runtime.paired_airpods_address",
                    side_effect=(address, address, address, address + 1)), \
                 patch("interface.dashboard_runtime.guided_motion", side_effect=guided) as guide, \
-                patch("interface.dashboard_runtime._calibrate_motion") as calibrate, \
+                patch("interface.dashboard_runtime._test_airpods_motion", return_value=True) as retest, \
                 patch("interface.dashboard_runtime.AirPodsMotion") as external, \
                 patch("interface.dashboard_runtime.AudioSession") as audio, \
                 patch("interface.dashboard_runtime.LocalCamera") as camera, \
                 patch("interface.dashboard_runtime._session") as session:
-            calibrate.return_value.poll.side_effect = [
-                Mock(decision=decision) for decision in (Decision.CONFIRM, Decision.REJECT) * 2
-            ]
             worker(requests, decisions, events, stop)
-        guide.assert_called_once_with(settings, address, decisions, stop, events)
+        guide.assert_called_once_with(settings, address, stop, events)
         self.assertEqual(lifetime, ["open", "close"])
-        self.assertEqual(calibrate.call_count, 2)
-        self.assertEqual(calibrate.call_args.kwargs, {"max_neutral": 6.0})
+        retest.assert_called_once()
         self.assertEqual(motion.start.call_count, 2)
         self.assertEqual(session.call_args_list[0].args, (options, False, decisions, events, stop, None))
         self.assertEqual(session.call_args_list[0].kwargs, {"motion_source": motion.source})

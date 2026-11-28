@@ -89,7 +89,7 @@ def main(argv=None) -> int:
     if not samples:
         print("Reconnect the AirPods and retry soon after they connect.")
         return 1
-    print("Valid motion reached Windows. For guided calibration, open Devices > Test AirPods motion in NV1.")
+    print("Valid motion reached Windows. For guided calibration, open Devices > Calibrate AirPods in NV1.")
     return 0
 
 
