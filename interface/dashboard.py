@@ -1,4 +1,4 @@
-"""Second Voice AI desktop interface. Tk objects live only in the UI process."""
+"""NV1 desktop interface. Tk objects live only in the UI process."""
 
 import argparse
 import json
@@ -30,6 +30,9 @@ MUTED = "#ADBED3"
 CYAN = "#76E0F0"
 BLUE = "#244777"
 ORANGE = "#FFD088"
+DEMO_TRANSCRIPT = "cof… mi, please"
+DEMO_MILK = "Could I have some milk, please?"
+DEMO_COFFEE = "Could I have coffee with milk, please?"
 
 STATE_LABEL = {
     State.IDLE: "Microphone off",
@@ -144,7 +147,7 @@ class AudioMeter(Canvas):
 class Dashboard(ctk.CTk):
     def __init__(self, *, demo=False):
         super().__init__(fg_color=BG)
-        self.title("Second Voice AI · NV1")
+        self.title("NV1")
         self.geometry("1150x820")
         self.minsize(970, 670)
         self.demo = demo
@@ -163,6 +166,7 @@ class Dashboard(ctk.CTk):
         self.visible_page = ""
         self.gate_controls = None
         self.demo_callbacks = []
+        self.demo_memory = ""
         self.poll_handle = None
         self.public_value = "Locked"
         self.notice = StringVar(value="")
@@ -182,9 +186,9 @@ class Dashboard(ctk.CTk):
             self._request("devices")
             self.poll_handle = self.after(35, self._poll)
         else:
-            self.notice.set("Simulated session. Devices and cloud services are disabled.")
+            self.notice.set("Choose Start listening to begin. This demo uses simulated data, with no live devices or cloud services.")
+            render_text(self.examples, "Simulated memory appears here after a confirmed delivery.")
             self._sync_buttons()
-            self.demo_callbacks.append(self.after(200, self._start_demo))
 
     def _build(self):
         self.grid_columnconfigure(1, weight=1)
@@ -199,7 +203,7 @@ class Dashboard(ctk.CTk):
         logo.create_oval(2, 2, 35, 35, fill=BLUE, outline="")
         for x, height in [(11, 8), (16, 15), (21, 19), (26, 10)]:
             logo.create_line(x, 18 - height / 2, x, 18 + height / 2, fill=CYAN, width=2.4, capstyle="round")
-        label(brand, "Second Voice AI", size=16, bold=True).pack(side="left")
+        label(brand, "NV1", size=18, bold=True).pack(side="left")
         self.main = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
         self.main.grid(row=0, column=1, sticky="nsew")
         self.pages = {}
@@ -218,10 +222,9 @@ class Dashboard(ctk.CTk):
                                           scrollbar_button_color=EDGE, scrollbar_button_hover_color=BLUE)
             self.pages[name] = page
             build(page)
-        label(sidebar, "NV1", size=18, bold=True, color=CYAN).pack(side="bottom", anchor="w", padx=25, pady=(0, 23))
         if self.demo:
             label(sidebar, "SIMULATED DEMO", size=12, bold=True, color=ORANGE).pack(
-                side="bottom", anchor="w", padx=25, pady=(0, 8),
+                side="bottom", anchor="w", padx=25, pady=(0, 23),
             )
         self._show("Communication")
 
@@ -731,23 +734,39 @@ class Dashboard(ctk.CTk):
         if self.busy or self.closing:
             return
         self.busy = "start"
+        self.demo_attempt = uuid4()
         self.public_value = "Locked"
         self._sync_buttons()
         self.notice.set("Simulated session. Use the confirmation controls to try the workflow.")
         self._apply_view(WorkflowView(state=State.RECORDING))
         self.meter.history = [0.018 + 0.26 * abs(sin(index * 0.44)) ** 2 for index in range(64)]
         self._meter(0.08)
-        self.demo_callbacks.append(self.after(450, lambda: self._demo_preview(False)))
+        self.demo_callbacks.append(self.after(450, self._demo_transcribe))
 
-    def _demo_preview(self, alternative):
-        if self.busy != "start":
-            return
+    def _demo_transcribe(self):
         self._meter(0)
+        self._apply_view(WorkflowView(state=State.TRANSCRIBING))
+        self.demo_callbacks.append(self.after(400, self._demo_reconstruct))
+
+    def _demo_reconstruct(self):
+        self._apply_view(WorkflowView(state=State.RECONSTRUCTING, transcript=DEMO_TRANSCRIPT))
+        if self.demo_memory:
+            candidates = self.demo_memory, DEMO_MILK if self.demo_memory == DEMO_COFFEE else DEMO_COFFEE
+        else:
+            candidates = DEMO_MILK, DEMO_COFFEE
+        self.demo_callbacks.append(self.after(450, lambda: self._demo_preview(*candidates)))
+
+    def _demo_preview(self, sentence, *alternatives):
         self._apply_view(WorkflowView(
-            state=State.AWAITING_CONFIRMATION, transcript="cof… mi, please",
-            candidate="Could I have some milk, please?" if alternative else "Could I have coffee with milk, please?",
-            alternatives=() if alternative else ("Could I have some milk, please?",),
-            confirmation=Confirmation(uuid4(), uuid4(), monotonic() + 30), processing_seconds=0.84,
+            state=State.PRIVATE_PLAYBACK, transcript=DEMO_TRANSCRIPT,
+            candidate=sentence, alternatives=alternatives,
+        ))
+        self.demo_callbacks.append(self.after(650, self._demo_enable_confirmation))
+
+    def _demo_enable_confirmation(self):
+        self._apply_view(replace(
+            self.view, state=State.AWAITING_CONFIRMATION,
+            confirmation=Confirmation(self.demo_attempt, uuid4(), monotonic() + 30),
         ))
         self._demo_countdown(self.view.confirmation)
 
@@ -767,8 +786,7 @@ class Dashboard(ctk.CTk):
                 "Simulated speaker delivery complete.", delivered=True,
             )))
         elif self.view.alternatives:
-            self._apply_view(replace(self.view, state=State.PRIVATE_PLAYBACK, confirmation=None))
-            self.demo_callbacks.append(self.after(450, lambda: self._demo_preview(True)))
+            self._demo_preview(*self.view.alternatives)
         else:
             self._finish_demo("Simulated clarification requested.")
 
@@ -778,6 +796,12 @@ class Dashboard(ctk.CTk):
         self._cancel_demo_callbacks()
         self.meter.history = [0.0] * 64
         self._meter(0)
+        if delivered:
+            self.demo_memory = self.view.candidate
+            render_text(
+                self.examples,
+                f"{DEMO_TRANSCRIPT} → {self.demo_memory}\n\nSimulated memory clears when the demo closes.",
+            )
         self._apply_view(replace(self.view, state=State.IDLE, confirmation=None))
         self._sync_buttons()
         self.notice.set(message)
