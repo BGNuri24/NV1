@@ -179,6 +179,48 @@ The versioned model used in testing has SHA-256 `64184e229b263107bc2b804c6625db1
 
 NV1 keeps calibration in memory for the session. Webcam images and facial landmarks stay on the PC. The prototype uses the selected webcam for motion and the AirPods for audio.
 
+## Use automatic listening (Stage 6)
+
+In the project root, use the same Python environment as Stages 4–5. Install the CPU runtime and download the versioned Silero model once. Speech detection runs locally. [Silero VAD v6.2.2 model](https://github.com/snakers4/silero-vad/blob/v6.2.2/src/silero_vad/data/silero_vad.onnx)
+
+```powershell
+$StagePython = '.\.venv311\Scripts\python.exe'
+& $StagePython -m pip install -r requirements-vad.txt
+New-Item -ItemType Directory -Force .tools | Out-Null
+curl.exe --fail --location --output .tools/silero_vad.onnx https://raw.githubusercontent.com/snakers4/silero-vad/v6.2.2/src/silero_vad/data/silero_vad.onnx
+Get-FileHash .tools/silero_vad.onnx -Algorithm SHA256
+```
+
+The tested model SHA-256 is `1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3`. Use the Stage 4 hardware checks and the Stage 5 camera setup to set `$AirPodsMic`, `$AirPodsOut`, `$ComputerOut`, and `$CameraIndex` in the same PowerShell window.
+
+```powershell
+& $StagePython main.py communicate --input $AirPodsMic --private $AirPodsOut --public $ComputerOut --camera $CameraIndex --language en --cloud-consent --reconstruction-consent --tts-consent
+```
+
+**A**, then **Enter** enables automatic listening. Speak after the listening message appears. After the private preview, nod to confirm or shake your head to reject. The displayed keyboard codes also work. **Escape** stops automatic listening and cancels the current attempt, including a pending confirmation. From the microphone-off prompt, **Enter** alone records one manual clip. **Q**, then **Enter** exits from that prompt. If an audio or provider error stops the session, address the displayed error and enable listening again.
+
+The microphone may capture nearby people during an enabled session. Speech detection estimates whether audio contains speech. It cannot identify the intended speaker. A bounded pre-roll stays in memory and can become part of the utterance sent for transcription under the existing cloud consent. Cancelled and incomplete captures are discarded locally. Escape discards results from a cloud request that was already in flight once it returns or times out.
+
+| Setting | Default | How to adjust |
+| --- | --- | --- |
+| `--silence-seconds` | 2.5 | Try 4 or more if you pause between fragments. |
+| `--min-speech-seconds` | 0.16 | Try 0.10 for very short sounds or raise it to filter brief noise. |
+| `--pre-roll-seconds` | 0.5 | Increase if word beginnings are clipped. |
+| `--mic-gain` | 1.0 | Try 1.5 for a weak signal. Higher gain also raises noise. |
+| `--speech-threshold` | 0.35 | Lower for missed speech or raise for false starts. |
+| `--max-utterance-seconds` | 25 | Set the limit for each automatic clip, including pre-roll. |
+| `--resume-delay-seconds` | 0.8 | Increase if speaker sound still reaches the microphone after playback. |
+
+If Silero is unavailable, add `--vad energy` for a local RMS detector and adjust `--energy-floor` if needed. Give this fallback about half a second of room sound each time listening starts so it can estimate the noise floor. Its threshold responds to volume, and variable background noise can trigger it. Use the manual control if either detector consistently misses the speaker's voice.
+
+### Physical verification
+
+1. Before enabling listening, speak and verify the microphone stays off. Enable listening and wait ten seconds in silence with a fan or other steady background noise. Check that no preview appears.
+2. Speak a short phrase quietly, pause for one to two seconds, and finish it. Check that both fragments reach the same private preview. Try a longer pause with a higher `--silence-seconds` value. Check a sustained utterance using a short `--max-utterance-seconds` value.
+3. Ask a consenting nearby person to speak. If NV1 previews their words, reject or cancel. Check that the speakers stay silent. Repeat with a clap or other brief noise and note any false start.
+4. Confirm a non-sensitive sentence, stay silent through both playbacks and the return to listening, and check that playback starts no new attempt. Repeat several times, including rejection and confirmation expiry.
+5. Press **Escape** while idle in an enabled session, mid-utterance, and at the decision prompt on separate attempts. Confirm the microphone stays off after each cancellation and that no cancelled candidate reaches the speakers. Press **Enter** from the microphone-off prompt to verify manual capture.
+
 ## Bluetooth troubleshooting
 
 - **AirPods show up only as WDM-KS or are absent.** A hands-free driver entry can appear before Windows exposes an active WASAPI endpoint. Check that the AirPods are connected in Bluetooth settings and visible under both **Input** and **Output** in **Settings → System → Sound**. Run `list` again from a fresh process. If the audio endpoints still fail to appear, remove the AirPods in Bluetooth settings, pair again, and check for updated Bluetooth and audio drivers from the PC manufacturer. [Microsoft Bluetooth audio troubleshooting](https://support.microsoft.com/en-us/windows/hardware/audio/fix-sound-or-audio-problems-in-windows)

@@ -83,3 +83,9 @@ A cancellation during processing returns to idle once the current operation clos
 OpenCV drains the explicitly selected DirectShow camera on a reader thread. During calibration or an active decision window, MediaPipe Face Landmarker estimates a facial transformation matrix locally from the latest fresh frame. The vision layer derives pitch, yaw and roll only when one face is visible. The standalone diagnostic displays the local image and recognition state.
 
 After private playback, the terminal arms a fresh movement tracker for the existing `Confirmation`. The tracker requires a centered dwell, two sustained opposite excursions on one axis and a centered finish. A cooldown persists across candidates. The terminal checks the observation time and passes the original attempt and candidate token to the existing single-use gate. Face loss, ambiguous faces, a tracking gap or an excessive head turn after acquisition disable gestures for that preview. Keyboard decisions remain available through the same gate.
+
+## Stage 6 automatic listening
+
+The terminal enables automatic listening on an explicit command and keeps it enabled across completed interactions. Each turn enters `LISTENING` from `IDLE`. The selected WASAPI microphone opens on the main thread under the shared stream lock. A bounded queue feeds 32 ms frames to the local Silero classifier or the explicitly selected adaptive RMS fallback. On sustained speech evidence, the workflow moves to `RECORDING` and retains a bounded pre-roll. A silence duration or clip limit ends capture.
+
+Capture closes before transcription. The microphone stays closed throughout reconstruction, synthesis, playback and the decision window. Before a new turn, the terminal waits through a playback guard interval and the capture path resets the detector, queue and pre-roll. Escape cancels the attempt and disables automatic listening. Playback still requires the existing candidate-scoped decision.

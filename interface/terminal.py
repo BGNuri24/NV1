@@ -5,6 +5,7 @@ import sys
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from itertools import count
+from pathlib import Path
 from threading import Event, Thread
 from time import monotonic, sleep
 
@@ -13,7 +14,11 @@ from ai.synthesis import OpenAISynthesizer, SynthesisError
 from ai.transcription import OpenAITranscriber, TranscriptionError
 from audio.errors import AudioError
 from audio.session import AudioSession, validate_record_seconds
-from config import AudioSettings, GestureSettings, ReconstructionSettings, SynthesisSettings, TranscriptionSettings
+from audio.vad import EnergyVad, SileroVad, VoiceDetector
+from config import (
+    VAD_MODEL, AudioSettings, GestureSettings, ListeningSettings, ReconstructionSettings,
+    SynthesisSettings, TranscriptionSettings,
+)
 from core.workflow import CommunicationWorkflow, Confirmation, Decision, State
 from interface.gesture_controls import GestureControls, GestureDecision, calibrate
 from vision.camera import CameraError, LocalCamera, add_camera_options
@@ -100,6 +105,17 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--private", help="Exact WASAPI AirPods output name.")
     parser.add_argument("--public", help="Exact WASAPI computer speaker name.")
     parser.add_argument("--seconds", type=float, default=5, help="Recording duration in seconds (default 5).")
+    defaults = ListeningSettings()
+    parser.add_argument("--vad", choices=("silero", "energy"), default="silero", help="Local speech detector.")
+    parser.add_argument("--vad-model", type=Path, default=VAD_MODEL, help="Path to the local Silero ONNX model.")
+    parser.add_argument("--silence-seconds", type=float, default=defaults.silence_seconds, help="Pause that ends speech.")
+    parser.add_argument("--min-speech-seconds", type=float, default=defaults.min_speech_seconds, help="Speech to trigger recording.")
+    parser.add_argument("--pre-roll-seconds", type=float, default=defaults.pre_roll_seconds, help="Audio to keep before speech.")
+    parser.add_argument("--mic-gain", type=float, default=defaults.gain, help="Capture gain for automatic listening.")
+    parser.add_argument("--max-utterance-seconds", type=float, default=defaults.max_seconds, help="Automatic clip duration limit.")
+    parser.add_argument("--speech-threshold", type=float, default=defaults.threshold, help="Silero score threshold.")
+    parser.add_argument("--energy-floor", type=float, default=defaults.energy_floor, help="Minimum RMS for the energy detector.")
+    parser.add_argument("--resume-delay-seconds", type=float, default=defaults.resume_delay_seconds, help="Pause before reopening the mic.")
     parser.add_argument("--confirm-seconds", type=float, default=30, help="Decision window in seconds (default 30).")
     parser.add_argument("--language", help="Transcription language, such as en or auto.")
     parser.add_argument("--tts-model", help="OpenAI Realtime model for speech synthesis.")
@@ -140,21 +156,46 @@ def _read_choice(keyboard: WindowsKeyboard, confirmation: Confirmation, challeng
             gestures.disarm()
 
 
-def _run(workflow: CommunicationWorkflow, keyboard: WindowsKeyboard, seconds: float,
-         gestures: GestureControls | None = None) -> int:
+def _run(
+    workflow: CommunicationWorkflow, keyboard: WindowsKeyboard, seconds: float,
+    gestures: GestureControls | None = None, *,
+    listening: ListeningSettings = ListeningSettings(),
+    make_detector: Callable[[], VoiceDetector] | None = None,
+) -> int:
     challenges = count(1)
+    detector = None
+    resume = False
     print("NV1 uses an AI-generated voice. Tell anyone who will hear the computer speakers.")
     print("Press Escape to cancel an attempt. Use Ctrl+C to exit at any time.")
     while True:
-        command = keyboard.read_command("Enter to record, or Q then Enter to quit: ")
-        if command == "q":
-            return 0
-        if command != "":
-            continue
+        if detector is None:
+            prompt = "Enter to record, or Q then Enter to quit: "
+            if make_detector is not None:
+                prompt = "Microphone off. A then Enter to start listening, Enter to record manually, or Q then Enter to quit: "
+            command = keyboard.read_command(prompt)
+            if command == "q":
+                return 0
+            if command == "a" and make_detector is not None:
+                try:
+                    detector = make_detector()
+                except AudioError as exc:
+                    print(exc)
+                    continue
+                resume = False
+                print("Listening session enabled. The microphone may capture nearby people. Press Escape to stop.")
+            elif command != "":
+                continue
         stop = Event()
-        print(f"Recording for {seconds:g} s, then preparing a private preview.", flush=True)
         with keyboard.during_operation(stop):
-            workflow.start(seconds, stop)
+            if detector is None:
+                print(f"Recording for {seconds:g} s, then preparing a private preview.", flush=True)
+                workflow.start(seconds, stop)
+            else:
+                if resume:
+                    stop.wait(listening.resume_delay_seconds)
+                if not stop.is_set():
+                    print("Listening for speech. Escape stops listening.", flush=True)
+                    workflow.start_listening(detector, listening, stop)
 
         while (confirmation := workflow.pending_confirmation) is not None:
             challenge = next(challenges)
@@ -162,6 +203,7 @@ def _run(workflow: CommunicationWorkflow, keyboard: WindowsKeyboard, seconds: fl
             if choice is None:
                 continue  # The gate expires the candidate on the next pending_confirmation check.
             if choice == _ESCAPE:
+                stop.set()
                 workflow.cancel(confirmation.attempt_id)
             else:
                 with keyboard.during_operation(stop):
@@ -176,6 +218,11 @@ def _run(workflow: CommunicationWorkflow, keyboard: WindowsKeyboard, seconds: fl
             print(f"Clarification needed: {workflow.message!r}")
         elif workflow.message:
             print(workflow.message)
+        if detector is not None and (stop.is_set() or workflow.state is State.ERROR):
+            detector.reset()
+            detector = None
+            print("Listening stopped. Microphone off.")
+        resume = detector is not None
         workflow.acknowledge()
 
 
@@ -183,6 +230,17 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         validate_record_seconds(args.seconds)
+        listening = ListeningSettings(
+            silence_seconds=args.silence_seconds, min_speech_seconds=args.min_speech_seconds,
+            pre_roll_seconds=args.pre_roll_seconds, gain=args.mic_gain, max_seconds=args.max_utterance_seconds,
+            threshold=args.speech_threshold, energy_floor=args.energy_floor, resume_delay_seconds=args.resume_delay_seconds,
+        )
+
+        def make_detector() -> VoiceDetector:
+            if args.vad == "energy":
+                return EnergyVad(listening.energy_floor)
+            return SileroVad(args.vad_model, listening.threshold)
+
         transcriber = OpenAITranscriber(TranscriptionSettings.load(
             language=args.language, cloud_consent=args.cloud_consent,
         ))
@@ -213,7 +271,7 @@ def main(argv: list[str] | None = None) -> int:
                 except CameraError as exc:
                     resources.close()
                     print(f"{exc} Continuing with keyboard controls.")
-            return _run(workflow, keyboard, args.seconds, controls)
+            return _run(workflow, keyboard, args.seconds, controls, listening=listening, make_detector=make_detector)
     except (AudioError, TranscriptionError, ReconstructionError, SynthesisError, ValueError) as exc:
         print(f"NV1 could not start: {exc}", file=sys.stderr)
         return 1

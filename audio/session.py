@@ -1,8 +1,10 @@
 """Sequential audio operations on independently selected endpoints."""
 
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
 from math import isfinite
+from queue import Empty, Full, Queue
 from threading import Event, Lock
 from time import monotonic, sleep
 
@@ -12,10 +14,9 @@ from numpy.typing import NDArray
 
 from audio.devices import Device, StreamFormat, negotiate_format, resolve_device
 from audio.errors import AudioCancelled, AudioDeviceError, AudioStreamError
+from audio.vad import FRAME_SECONDS, Utterance, VoiceDetector
 from audio.wav import AudioClip
-from config import AudioSettings
-
-MAX_RECORD_SECONDS = 30
+from config import MAX_RECORD_SECONDS, AudioSettings, ListeningSettings
 # Serialize sessions so both microphone capture and playback own the audio stack in turn.
 _stream_lock = Lock()
 
@@ -170,6 +171,80 @@ def _tone(frequency: int) -> AudioClip:
     return AudioClip(samples[:, None], rate)
 
 
+def _capture_speech(
+    device: Device, stream_format: StreamFormat, detector: VoiceDetector, settings: ListeningSettings,
+    stop: Event, on_speech: Callable[[], None],
+) -> AudioClip:
+    rate = stream_format.sample_rate
+    block_size = round(rate * FRAME_SECONDS)
+    blocks: Queue[NDArray[np.float32]] = Queue(maxsize=16)
+    finished = Event()
+    failure = ""
+    utterance = Utterance(settings, rate, block_size)
+    detector.reset()
+
+    def callback(data, frames, _time, status):
+        nonlocal failure
+        if stop.is_set():
+            raise sd.CallbackAbort
+        if status.input_overflow or frames != block_size:
+            failure = "dropped or incomplete microphone frames"
+            raise sd.CallbackAbort
+        try:
+            blocks.put_nowait(data.copy())
+        except Full:
+            failure = "speech detection fell behind microphone capture"
+            raise sd.CallbackAbort from None
+
+    clip = None
+    try:
+        if stop.is_set():
+            raise AudioCancelled("Automatic listening stopped.")
+        stream = sd.InputStream(
+            device=device.index, samplerate=rate, channels=stream_format.channels,
+            dtype="float32", latency="high", blocksize=block_size, callback=callback,
+            finished_callback=finished.set,
+        )
+        with closing(stream):
+            if stop.is_set():
+                raise AudioCancelled("Automatic listening stopped.")
+            stream.start()
+            deadline = monotonic() + 3
+            while not stop.is_set() and not finished.is_set() and not failure:
+                try:
+                    data = blocks.get(timeout=0.05)
+                except Empty:
+                    if monotonic() >= deadline:
+                        failure = "the microphone stopped delivering frames"
+                    continue
+                deadline = monotonic() + 3
+                mono = data.mean(axis=1) * settings.gain
+                if not np.isfinite(mono).all():
+                    failure = "invalid microphone samples"
+                    break
+                np.clip(mono, -1, 1, out=mono)
+                was_recording = utterance.recording
+                speech = detector.is_speech(mono, rate, recording=was_recording)
+                if stop.is_set():
+                    break
+                clip = utterance.push(mono, speech)
+                if not was_recording and utterance.recording:
+                    on_speech()
+                if clip is not None:
+                    if finished.is_set():
+                        failure = failure or "the microphone stopped unexpectedly"
+                    break
+            if not finished.is_set():
+                stream.abort()
+    except sd.PortAudioError as exc:
+        raise AudioStreamError(f"Automatic capture failed on {device.label}. Check the connection.") from exc
+    if stop.is_set():
+        raise AudioCancelled("Automatic listening stopped.")
+    if failure or clip is None:
+        raise AudioStreamError(f"Automatic capture ended on {device.label} ({failure or 'microphone stopped'}).")
+    return clip
+
+
 @dataclass(frozen=True, slots=True)
 class PlaybackRoutes:
     private: Device
@@ -217,6 +292,24 @@ class AudioSession:
         if not frames:
             raise AudioStreamError("The recording stopped before any audio was captured. Record for longer.")
         return AudioClip(samples[:frames].mean(axis=1, keepdims=True), stream_format.sample_rate)
+
+    def listen_for_speech(
+        self, stop: Event, detector: VoiceDetector, settings: ListeningSettings, on_speech: Callable[[], None],
+    ) -> AudioClip:
+        """Keep the selected input open until one utterance ends or the session stops."""
+        with _stream_lock:
+            if stop.is_set():
+                raise AudioCancelled("Automatic listening stopped.")
+            device = self.microphone()
+            stream_format = negotiate_format(device, "input", self.settings.sample_rate)
+            try:
+                clip = _capture_speech(device, stream_format, detector, settings, stop, on_speech)
+            finally:
+                # Allow the Bluetooth profile change after the input has closed.
+                stop.wait(self.settings.settle_seconds)
+        if stop.is_set():
+            raise AudioCancelled("Automatic listening stopped.")
+        return clip
 
     def play_private(self, clip: AudioClip) -> None:
         with _stream_lock:
