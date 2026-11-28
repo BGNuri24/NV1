@@ -10,6 +10,38 @@ from dotenv import dotenv_values
 
 ENV_FILE = Path(__file__).resolve().with_name(".env")
 FACE_MODEL = ENV_FILE.parent / ".tools" / "face_landmarker.task"
+VAD_MODEL = ENV_FILE.parent / ".tools" / "silero_vad.onnx"
+MAX_RECORD_SECONDS = 30
+
+
+@dataclass(frozen=True, slots=True)
+class ListeningSettings:
+    silence_seconds: float = 2.5
+    min_speech_seconds: float = 0.16
+    pre_roll_seconds: float = 0.5
+    gain: float = 1.0
+    max_seconds: float = 25.0
+    threshold: float = 0.35
+    energy_floor: float = 0.003
+    resume_delay_seconds: float = 0.8
+
+    def __post_init__(self) -> None:
+        limits = (
+            ("Silence duration", self.silence_seconds, 0.4, 10),
+            ("Minimum speech duration", self.min_speech_seconds, 0.064, 2),
+            ("Pre-roll duration", self.pre_roll_seconds, 0, 2),
+            ("Microphone gain", self.gain, 0.25, 8),
+            ("Maximum utterance duration", self.max_seconds, 1, MAX_RECORD_SECONDS),
+            ("Silero speech threshold", self.threshold, 0.1, 0.95),
+            ("Minimum RMS", self.energy_floor, 0.0005, 0.1),
+            ("Playback guard interval", self.resume_delay_seconds, 0.25, 3),
+        )
+        for name, value, low, high in limits:
+            if not low <= value <= high:
+                raise ValueError(f"{name} must be between {low:g} and {high:g}.")
+        onset_window = max(0.35, 1.5 * self.min_speech_seconds)
+        if self.max_seconds < self.pre_roll_seconds + onset_window + 0.1:
+            raise ValueError("Maximum utterance duration must leave room for pre-roll and minimum speech.")
 
 
 @dataclass(frozen=True, slots=True)
