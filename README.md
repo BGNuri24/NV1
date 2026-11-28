@@ -1,6 +1,87 @@
 # NV1
 
-NV1 is a wearable assistive communication prototype for people with dysarthria, aphasia, and other speech difficulties, including after a stroke. The Stage 4 prototype records, transcribes, reconstructs, and privately previews a synthetic reading. A keyboard decision controls whether the same audio plays through the computer speakers.
+NV1 is an assistive communication prototype for people with dysarthria, aphasia, and other speech difficulties, including after a stroke. It listens during an explicitly enabled session, proposes an interpretation, and plays it privately through AirPods. A deliberate nod or a manual confirmation releases that exact preview to the separately selected computer speakers. A head shake or manual rejection advances to another possibility or asks for clarification. Optional local memory supplies relevant examples from previous confirmed deliveries.
+
+## Windows quick start
+
+Install Git and 64-bit Python 3.11 with Tcl/Tk and pip. In PowerShell, run the commands below. The setup creates `.venv311`, installs the pinned dependencies, downloads and checks the two local models, and creates an ignored `.env` if one is missing. Internet access is needed for the first installation. [Python on Windows](https://docs.python.org/3.11/using/windows.html)
+
+```powershell
+git clone https://github.com/BGNuri24/NV1.git
+cd NV1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup.ps1
+notepad .env
+```
+
+Create an OpenAI project API key, set `OPENAI_API_KEY=` in `.env`, and save. NV1 uses the same key for transcription, sentence reconstruction, and speech synthesis. Keep the key local and out of screenshots and Git. [OpenAI API keys](https://platform.openai.com/api-keys)
+
+If Python is installed outside your PATH, pass `-Python "C:\path\to\python.exe"` to the setup command. The execution policy flag applies to the child PowerShell process.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\launch.ps1 -Check
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\launch.ps1
+```
+
+The launch check verifies local dependencies and model availability. Follow the rehearsal steps below to check routing, gestures and live API access.
+
+### Connect and rehearse
+
+1. Pair the AirPods Pro 3 in Windows. In **Devices**, select **Refresh audio**, then select the exact **WASAPI** AirPods microphone, the AirPods **Private output**, and a distinct **Public output** on the PC. Run **Test mic level**, **Test private tone**, and **Test speaker tone**. Verify that each tone is audible only at its selected destination. [Bluetooth troubleshooting](#bluetooth-troubleshooting)
+2. Select **Scan cameras**, choose the working camera, and select **Calibrate**. Sit comfortably with your whole face in view, look at the screen and hold your neutral position until calibration finishes. In **Accessibility**, tune gesture sensitivity and speech-ending silence for the speaker. Verify a deliberate nod and shake, then look away during a preview and confirm that the speakers stay silent. Set **Camera** to **Off** for the manual route. [Detailed camera calibration and diagnostics](#calibrate-and-test-webcam-gestures-stage-5)
+3. With the speaker's consent, enable the three **Cloud permissions** in **Devices**. To demonstrate learning, open **Memory**, enable the profile, learning, and context sharing, then select **Save profile** before starting. Use non-sensitive example speech with everyone at the demo.
+4. In **Communication**, select **Start listening** for automatic capture or **Record once** for manual capture. Listen to the entire private preview. Nod to confirm or shake to reject. The corresponding buttons and **Ctrl+Enter**/**Ctrl+R** are also available by default. Press **Stop** or **Escape** to cancel and turn off the mic. Test cancellation, an AirPods disconnect and camera loss before presenting.
+
+If the AirPods input fails the check, a tested Windows microphone with the AirPods kept as the private output is an option. Identify the microphone you actually use. If private routing, internet, or gesture recognition cannot be rehearsed, use the offline backup for that part.
+
+## Offline demonstration
+
+If the full setup already ran, start the demo directly. On a machine being prepared only for the offline demo, install its dependencies while still online.
+
+```powershell
+# One-time installation if the full setup has not run
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -DemoOnly
+
+# Use this at the event, including with the network disconnected
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\launch.ps1 -Demo
+```
+
+The dashboard displays **SIMULATED DEMO** throughout. It uses fixture text and illustrates the audio and gesture workflow with status changes and manual decisions. It opens no microphone, camera, speakers, or cloud connection, and makes no profile writes. It produces no sound.
+
+1. In **Communication**, select **Start listening**. The fixture shows a fragmented request for coffee with milk. When the decision opens, select **Reject** on the first preview that asks for milk alone.
+2. Wait for the replacement preview. Select **Confirm** on the coffee-with-milk sentence. Point out that the simulated speaker state remained locked until the second decision.
+3. Open **Memory** to see the example saved for this window. Go back to **Communication** and select **Start listening** again. The matching sentence is now offered first and still requires confirmation. **Stop** or **Escape** cancels. Closing the window clears simulated memory.
+
+## Two-minute live demo
+
+| Time | What to show |
+| --- | --- |
+| 0:00–0:18 | Explain that some people can know what they want to say while a listener hears only fragments. NV1 offers a private preview and leaves the decision with the speaker. Briefly point out the separate AirPods and PC routes. |
+| 0:18–0:43 | Select **Start listening** and say a short fragmented phrase such as “cof… mi, please.” Point to the captured transcript and the proposed interpretation. Say what you actually see on screen. |
+| 0:43–1:04 | Listen to the AirPods preview. Nod only when the candidate is right. Let the audience hear the confirmed public speech and show listening resume. Use a different utterance if clarification was needed. |
+| 1:04–1:30 | Try an ambiguous utterance. If a candidate is wrong, shake your head and point out that the speakers remain locked while the next preview is offered. If live candidates are correct or the hardware fails, open the labeled offline demo to show a repeatable rejection. |
+| 1:30–1:48 | Stop the live session. Open **Memory** and select **Reload**. Show the confirmed mapping from the successful turn. If using the offline backup, show its temporary example and the next matching preview. |
+| 1:48–2:00 | Close with the project direction. Move the laptop workflow to a portable wearable and test access, false confirmations and routing with consenting users. |
+
+Keep the offline window ready before presenting. If a live check fails, name the failure and switch to the simulated sequence above. Present the simulation as a workflow illustration.
+
+### Product direction
+
+The initial users are people who can benefit from a private, low-effort way to communicate when speech is fragmented or hard to hear. A potential commercial model combines a wearable purchase with optional hosted transcription and voice services. Another route is distribution through assistive-technology providers. Both are proposals to validate with users and partners.
+
+A future standalone wearable could move speech detection, gesture processing, and routing controls onto a small battery-powered device while retaining separate private and public outputs. Prototype work would focus on ergonomics, battery life, recovery from disconnects, privacy, and validation with consenting users.
+
+## Privacy and release status
+
+| Data | Handling |
+| --- | --- |
+| Microphone | Live capture runs during authorized listening and closes before the app processes or plays speech. Nearby conversations can be captured during an active session. The app keeps recordings in memory by default. Audio diagnostics save a WAV only when asked. |
+| OpenAI | With separate permissions, transcription receives a WAV and language/model settings, reconstruction receives text and any authorized, bounded profile hints with `store=false`, and Realtime synthesis receives the candidate sentence and voice settings. Provider handling depends on the endpoint and account controls. |
+| Webcam | Frames are processed locally for gestures and remain transient. |
+| Memory | The ignored local profile stores text and preferences. Optional learning happens after confirmed public delivery. In **Memory**, disable and save to stop learning and sharing, or delete the profile. Restart the app to reload startup preferences. |
+
+[OpenAI API data controls](https://developers.openai.com/api/docs/guides/your-data)
+
+The live path depends on OpenAI access, distinct WASAPI endpoints, and a working webcam for gestures. Transcription and reconstruction can misinterpret weak or fragmented speech. Head movements, lighting, and face visibility affect gesture detection. Use the private preview and the manual controls when needed. The six-second processing target and the full AirPods-to-speaker loop still require measurement on the demo PC. The prototype has no clinical validation. See [the final test and release report](PROGRESS.md#stage-10--release-and-hackathon-preparation) and [the system architecture](ARCHITECTURE.md).
 
 ## Run the hardware check
 
@@ -300,7 +381,7 @@ The microphone can pick up nearby speech while a session is active. The dashboar
 ## Automated verification
 
 ```powershell
-& $StagePython -m unittest discover -s tests -v
+& .\.venv311\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
 See [PROGRESS.md](PROGRESS.md) for verification status and [ARCHITECTURE.md](ARCHITECTURE.md) for module boundaries.

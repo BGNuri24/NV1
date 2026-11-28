@@ -101,3 +101,9 @@ After a candidate passes the existing confirmation gate and public playback comp
 ## Stage 8 desktop dashboard
 
 CustomTkinter renders the dashboard in the UI process. A spawned audio process runs the existing workflow, providers, audio diagnostics and camera calibration on its main thread. It sends snapshots and in-memory peak levels through queues. A shared stop event cancels capture and blocks a pending decision even while the audio process is waiting for a service. Dashboard buttons send the same attempt and candidate token used by gesture confirmation. Simulated previews run inside the UI process and use no devices or providers.
+
+## Stage 10 setup and offline demonstration
+
+`scripts/setup.ps1` provisions a Windows x64 Python 3.11 environment, installs the existing pinned requirements and checks the downloaded MediaPipe and Silero artifacts by SHA-256. It copies the environment template only when `.env` is absent. `-DemoOnly` installs the desktop requirements and skips live assets and environment configuration. `scripts/launch.ps1` selects the dashboard entry point, with `-Check` for local dependency and file checks.
+
+`dashboard --demo` builds only the UI process. It uses one simulated transcript and two candidates. Simulated decisions use the dashboard's token checks and receive fresh candidate IDs after a private preview and a fresh attempt ID on restart. A completed simulated delivery updates one mapping in memory for the current window. Demo mode opens no device, provider, or profile store. The confirmed playback gate in the live workflow retains responsibility for all real speaker delivery.
