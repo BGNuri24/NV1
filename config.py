@@ -285,3 +285,48 @@ class SynthesisSettings:
                 else (values.get("SECOND_VOICE_TTS_CONSENT") or "").strip().casefold() in _TRUE
             ),
         )
+
+
+WHISPER_MODEL = ENV_FILE.parent / ".tools" / "whisper-small.en"
+LLM_MODEL = ENV_FILE.parent / ".tools" / "qwen2.5-1.5b-instruct-q4_k_m.gguf"
+
+
+@dataclass(frozen=True, slots=True)
+class OfflineSettings:
+    """Local models for the offline test mode. Nothing here reaches a network service."""
+
+    whisper_model: Path = WHISPER_MODEL
+    llm_model: Path = LLM_MODEL
+    voice: str | None = None
+    language: str = "en"
+    threads: int = field(default_factory=lambda: max(1, min(8, (os.cpu_count() or 4) // 2)))
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "voice", (self.voice or "").strip() or None)
+        if self.language != "en":
+            raise ValueError("The offline Whisper model is English only. Set the language to en or auto.")
+        if not 1 <= self.threads <= 64:
+            raise ValueError("Offline model threads must be between 1 and 64.")
+
+    @classmethod
+    def load(cls, *, env_file: Path = ENV_FILE) -> "OfflineSettings":
+        values = {**dotenv_values(env_file, interpolate=False), **os.environ}
+        return cls(
+            whisper_model=Path(values.get("SECOND_VOICE_OFFLINE_WHISPER") or WHISPER_MODEL),
+            llm_model=Path(values.get("SECOND_VOICE_OFFLINE_LLM") or LLM_MODEL),
+            voice=values.get("SECOND_VOICE_OFFLINE_VOICE"),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class MotionSettings:
+    """Head motion from a local OpenTrack UDP bridge, such as an AirPods head tracker."""
+
+    port: int = 4242
+    sensitivity: float = 1.0
+
+    def __post_init__(self) -> None:
+        if not 1024 <= self.port <= 65535:
+            raise ValueError("The head-motion bridge port must be between 1024 and 65535.")
+        if not 0.65 <= self.sensitivity <= 1.5:
+            raise ValueError("Gesture sensitivity must be between 0.65 and 1.5.")

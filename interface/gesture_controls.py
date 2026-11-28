@@ -18,8 +18,10 @@ class GestureDecision:
 
 
 def calibrate(camera: LocalCamera, *, stop: Event | None = None,
-              notice: Callable[[str], None] = print) -> GestureTracker:
-    notice("Face the camera alone and hold your head still for one second.")
+              notice: Callable[[str], None] = print,
+              prompt: str = "Face the camera alone and hold your head still for one second.") -> GestureTracker:
+    """Calibrate neutral from any source with ``read(after)``, ``settings.sensitivity`` and samples with ``at`` and ``pose``."""
+    notice(prompt)
     calibration = Calibration()
     after = monotonic()
     deadline = after + 15

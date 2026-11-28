@@ -1,0 +1,475 @@
+"""Offline hands-free test mode: local adapters, AirPods motion source and the full session loop."""
+
+import importlib.util
+import os
+import socket
+import struct
+import unittest
+from dataclasses import dataclass
+from pathlib import Path
+from queue import Empty, Queue
+from tempfile import TemporaryDirectory
+from threading import Event, Thread, Timer
+from time import monotonic, sleep
+from unittest.mock import patch
+from uuid import uuid4
+
+import numpy as np
+
+from ai.local_reconstruction import LocalLlamaReconstructor, grounded, parse_reply
+from ai.local_synthesis import WindowsSapiSynthesizer
+from ai.local_transcription import LocalWhisperTranscriber
+from ai.reconstruction import ReconstructionConfigError, ReconstructionInput, ReconstructionResult, Suggestion
+from ai.synthesis import SynthesisError
+from ai.transcription import Transcript, TranscriptionConfigError
+from audio.errors import AudioCancelled, AudioStreamError
+from audio.wav import AudioClip
+from config import AudioSettings, ListeningSettings, MotionSettings, OfflineSettings
+from core.workflow import Decision, State
+from interface.dashboard_runtime import BUTTONS_LABEL, MOTION_LABEL, SessionOptions, _providers, _session
+from interface.gesture_controls import GestureControls
+from vision.airpods_motion import AirPodsMotion, MotionError, parse_packet
+from vision.gestures import GestureTracker, Pose
+
+
+def _clip(seconds=1.0, rate=48_000, value=0.2):
+    return AudioClip(np.full((int(seconds * rate), 1), value, dtype=np.float32), rate)
+
+
+class LocalTranscriptionTests(unittest.TestCase):
+    def setUp(self):
+        self.calls = []
+
+        @dataclass
+        class Segment:
+            text: str
+
+        class FakeWhisper:
+            def transcribe(fake, audio, **options):
+                self.calls.append((audio, options))
+                return iter([Segment("I w- want"), Segment(" the cup ")]), None
+
+        self.model = FakeWhisper()
+        self.asr = LocalWhisperTranscriber(OfflineSettings(), model=self.model)
+
+    def test_resamples_to_16k_mono_and_keeps_disfluent_text(self):
+        transcript = self.asr.transcribe(_clip(seconds=2.0))
+        audio, options = self.calls[0]
+        self.assertEqual(audio.ndim, 1)
+        self.assertEqual(len(audio), 32_000)
+        self.assertEqual(audio.dtype, np.float32)
+        self.assertEqual(options["language"], "en")
+        self.assertFalse(options["vad_filter"])
+        self.assertEqual(transcript.text, "I w- want the cup")
+        self.assertEqual(transcript.status, "transcribed")
+        self.assertFalse(transcript.simulated)
+        self.assertEqual(transcript.provider, "local-whisper")
+
+    def test_empty_audio_is_not_transcribed(self):
+        transcript = self.asr.transcribe(_clip(value=0.0))
+        self.assertEqual(transcript.status, "empty_audio")
+        self.assertEqual(self.calls, [])
+
+    def test_blank_result_is_no_speech(self):
+        self.model.transcribe = lambda audio, **options: (iter([]), None)
+        self.assertEqual(self.asr.transcribe(_clip()).status, "no_speech")
+
+    def test_missing_model_reports_setup_step(self):
+        with TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(TranscriptionConfigError, r"setup\.ps1 -Offline"):
+                LocalWhisperTranscriber(OfflineSettings(whisper_model=Path(folder)))
+
+
+class LocalReconstructionTests(unittest.TestCase):
+    def reconstruct(self, transcript, reply):
+        class FakeLlama:
+            def create_chat_completion(fake, **request):
+                self.request = request
+                return {"choices": [{"message": {"content": reply}}]}
+
+        return LocalLlamaReconstructor(OfflineSettings(), llm=FakeLlama()).reconstruct(
+            ReconstructionInput(original_transcript=transcript, language="en"),
+        )
+
+    def test_three_distinct_options_keep_names_and_numbers(self):
+        result = self.reconstruct("call Mary at 5", "1. I need to call Mary at 5.\n2. Please call Mary at 5.\n"
+                                  "3. Can you call Mary at 5?")
+        self.assertEqual(len(result.suggestions), 3)
+        self.assertEqual(len({item.id for item in result.suggestions}), 3)
+        self.assertEqual(result.original_transcript, "call Mary at 5")
+        self.assertTrue(all("Mary" in item.proposed_sentence and "5" in item.proposed_sentence
+                            for item in result.suggestions))
+        self.assertFalse(result.clarification_required)
+
+    def test_duplicates_changed_numbers_and_lost_negation_are_dropped(self):
+        result = self.reconstruct("no tea 2 cups", "1. I don't want tea, 2 cups.\n2. I don't want tea, 2 cups\n"
+                                  "3. I want tea, 2 cups.\n4. I don't want tea, 3 cups.")
+        self.assertEqual([item.proposed_sentence for item in result.suggestions], ["I don't want tea, 2 cups."])
+
+    def test_invented_topic_is_rejected_and_asks_to_rephrase(self):
+        result = self.reconstruct("Blahmmga.", "1. I'm having trouble speaking clearly.")
+        self.assertEqual(result.suggestions, ())
+        self.assertTrue(result.clarification_required)
+        self.assertEqual(result.clarification_question, "Could you say that another way?")
+
+    def test_model_question_is_used_when_meaning_is_unclear(self):
+        result = self.reconstruct("shop no", "ASK: Do you want to go to the shop?")
+        self.assertEqual(result.clarification_question, "Do you want to go to the shop?")
+        self.assertEqual(result.suggestions, ())
+
+    def test_unparseable_reply_asks_to_rephrase(self):
+        self.assertEqual(self.reconstruct("water cold", "I cannot help.").suggestions, ())
+
+    def test_request_is_local_list_format_capped_and_carries_only_the_transcript(self):
+        self.reconstruct("water cold", "1. Cold water, please.")
+        messages = self.request["messages"]
+        self.assertEqual(messages[-1], {"role": "user", "content": "Transcript: water cold"})
+        self.assertNotIn("response_format", self.request)
+        self.assertLessEqual(self.request["temperature"], 0.4)
+        words = ("cold", "warm", "fresh", "still", "sparkling")
+        result = parse_reply("water", "en", "\n".join(f"{n}. Some {word} water." for n, word in enumerate(words, 1)))
+        self.assertEqual(len(result.suggestions), 3)
+
+    def test_truncated_words_count_when_completed(self):
+        self.assertTrue(grounded("cof- milk", "Coffee with milk, please."))
+        self.assertFalse(grounded("um uh", "Coffee with milk, please."))
+
+    def test_missing_model_reports_setup_step(self):
+        with self.assertRaisesRegex(ReconstructionConfigError, r"setup\.ps1 -Offline"):
+            LocalLlamaReconstructor(OfflineSettings(llm_model=Path("missing.gguf")))
+
+
+class LocalSynthesisTests(unittest.TestCase):
+    class Engine:
+        def __init__(self, pcm):
+            self.pcm = pcm
+
+        def render(self, text, stop):
+            return self.pcm
+
+        def voices(self):
+            return ["Test voice"]
+
+    def test_returns_24k_mono_clip_from_pcm16(self):
+        pcm = (np.ones(12_000, dtype="<i2") * 1000).tobytes()
+        clip = WindowsSapiSynthesizer(engine=self.Engine(pcm)).synthesize("Water, please.", Event())
+        self.assertEqual(clip.sample_rate, 24_000)
+        self.assertEqual(clip.samples.shape, (12_000, 1))
+        self.assertAlmostEqual(float(clip.samples[0, 0]), 1000 / 32768)
+
+    def test_cancel_and_silence_raise(self):
+        synthesizer = WindowsSapiSynthesizer(engine=self.Engine(bytes(2000)))
+        stop = Event()
+        stop.set()
+        with self.assertRaisesRegex(SynthesisError, "cancelled"):
+            synthesizer.synthesize("Water.", stop)
+        with self.assertRaisesRegex(SynthesisError, "no audio"):
+            synthesizer.synthesize("Water.", Event())
+
+
+def _packet(pitch=0.0, yaw=0.0, roll=0.0):
+    return struct.pack("<6d", 0, 0, 0, yaw, pitch, roll)
+
+
+class AirPodsMotionTests(unittest.TestCase):
+    def setUp(self):
+        self.receiver_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.receiver_socket.bind(("127.0.0.1", 0))
+        self.address = self.receiver_socket.getsockname()
+        self.sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(self.sender.close)
+        self.motion = AirPodsMotion(MotionSettings(), sock=self.receiver_socket).__enter__()
+        self.addCleanup(self.motion.__exit__)
+        self.notices = []
+
+    def stream(self, trace, rate=60):
+        """Send (seconds, pitch, yaw) segments as real UDP packets at ``rate`` Hz."""
+        for seconds, pitch, yaw in trace:
+            for _ in range(max(1, int(seconds * rate))):
+                self.sender.sendto(_packet(pitch, yaw), self.address)
+                sleep(1 / rate)
+
+    def run_gesture(self, trace):
+        from core.workflow import Confirmation
+
+        controls = GestureControls(self.motion, GestureTracker(Pose(0, 0, 0), 1.0), notice=self.notices.append)
+        token = Confirmation(uuid4(), uuid4(), monotonic() + 10)
+        controls.arm(token)
+        sender = Thread(target=self.stream, args=(trace,), daemon=True)
+        sender.start()
+        decision = None
+        deadline = monotonic() + 6
+        while decision is None and monotonic() < deadline and (sender.is_alive() or controls.confirmation):
+            decision = controls.poll()
+            sleep(0.005)
+        sender.join()
+        return token, decision, controls
+
+    def test_parse_packet_maps_opentrack_axes_and_rejects_bad_data(self):
+        self.assertEqual(parse_packet(_packet(pitch=10, yaw=-20, roll=3)), Pose(10, -20, 3))
+        self.assertIsNone(parse_packet(b"short"))
+        self.assertIsNone(parse_packet(struct.pack("<6d", 0, 0, 0, float("nan"), 0, 0)))
+
+    def test_nod_confirms_and_shake_rejects_the_armed_candidate(self):
+        nod = [(0.5, 0, 0), (0.15, 16, 0), (0.15, -12, 0), (0.4, 0, 0)]
+        token, decision, _ = self.run_gesture(nod)
+        self.assertIsNotNone(decision)
+        self.assertIs(decision.decision, Decision.CONFIRM)
+        self.assertEqual(decision.confirmation, token)
+        sleep(1.3)  # tracker cooldown between gestures
+        shake = [(0.5, 0, 0), (0.15, 0, 20), (0.15, 0, -15), (0.4, 0, 0)]
+        token, decision, _ = self.run_gesture(shake)
+        self.assertIs(decision.decision, Decision.REJECT)
+        self.assertEqual(decision.confirmation, token)
+
+    def test_motion_before_arm_is_ignored(self):
+        self.motion.collect(False)
+        self.stream([(0.5, 0, 0), (0.15, 16, 0), (0.15, -12, 0), (0.4, 0, 0)])
+        self.assertIsNone(self.motion.latest)
+
+    def test_motion_gap_disables_gestures_for_that_preview(self):
+        token, decision, controls = self.run_gesture([(0.5, 0, 0)])
+        sleep(0.4)
+        self.assertIsNone(controls.poll())
+        self.assertIsNone(decision)
+        self.assertIsNone(controls.confirmation)
+        self.assertTrue(any("Tracking lost" in notice for notice in self.notices))
+
+    def test_silent_bridge_raises_motion_error(self):
+        self.motion.waiting_since = monotonic() - 6
+        with self.assertRaisesRegex(MotionError, "No head motion"):
+            self.motion.read(0)
+
+
+# ---------------------------------------------------------------- full offline session loop
+
+class FakeAudio:
+    """Records the order of microphone and playback operations. Clips carry a marker value."""
+
+    def __init__(self, test, listens=2, fail_preview=False):
+        self.test = test
+        self.events = []
+        self.listens = listens
+        self.fail_preview = fail_preview
+        self.mic_open = False
+
+    def microphone(self):
+        return "mic"
+
+    def output_routes(self):
+        return ("airpods", "speakers")
+
+    def listen_for_speech(self, stop, detector, settings, on_speech):
+        if len([event for event in self.events if event[0] == "listen"]) >= self.listens or stop.is_set():
+            stop.set()
+            raise AudioCancelled("Automatic listening stopped.")
+        self.events.append(("listen",))
+        self.mic_open = True
+        on_speech()
+        self.mic_open = False
+        return _clip(seconds=1.0, rate=16_000)
+
+    def play_preview(self, routes, clip, stop):
+        self.test.assertFalse(self.mic_open, "the microphone must be closed during private playback")
+        if self.fail_preview:
+            raise AudioStreamError("Playback incomplete on Headphones (AirPods Pro) (device disconnected).")
+        self.events.append(("private", round(float(clip.samples[0, 0]), 2)))
+
+    def _play_confirmed(self, routes, clip, stop):
+        self.test.assertFalse(self.mic_open)
+        self.events.append(("public", round(float(clip.samples[0, 0]), 2)))
+
+
+class FakeSynth:
+    """Each sentence gets a distinct clip marker, so playback events identify the exact sentence."""
+
+    def __init__(self, sentences):
+        self.markers = {text: round(0.1 * (index + 1), 2) for index, text in enumerate(sentences)}
+
+    def synthesize(self, sentence, stop):
+        marker = self.markers.setdefault(sentence, 0.9)
+        return AudioClip(np.full((2400, 1), marker, dtype=np.float32), 24_000)
+
+
+class FakeAsr:
+    provider = "local-whisper"
+
+    def transcribe(self, clip):
+        return Transcript("call mary 5", "transcribed", "local-whisper", "small.en", "en", 1.0, 0.1)
+
+
+class FakeLlm:
+    def __init__(self, sentences):
+        self.sentences = sentences
+
+    def reconstruct(self, utterance):
+        return ReconstructionResult(
+            original_transcript=utterance.original_transcript, clarification_required=False,
+            clarification_question=None,
+            suggestions=tuple(Suggestion(id=uuid4(), proposed_sentence=text) for text in self.sentences),
+        )
+
+
+OPTIONS = ("Call Mary at 5.", "Please call Mary at 5.", "Can you call Mary at 5?")
+
+
+class OfflineSessionTests(unittest.TestCase):
+    def run_session(self, script, *, listens=2, fail_preview=False, confirmation_seconds=1, motion=None):
+        """Run the real ``_session`` loop. ``script`` lists the decisions sent for successive previews."""
+        audio = FakeAudio(self, listens=listens, fail_preview=fail_preview)
+        synth = FakeSynth(OPTIONS)
+        providers = (FakeAsr(), FakeLlm(OPTIONS), synth)
+        options = SessionOptions(
+            audio=AudioSettings("mic", "airpods", "speakers"),
+            listening=ListeningSettings(resume_delay_seconds=0.25), gestures=None,
+            confirmation_seconds=confirmation_seconds, manual_seconds=5, detector="Energy", language=None,
+            voice=None, voice_speed=None, consent=(False, False, False), personalize=False,
+            offline=True, motion=motion,
+        )
+        decisions, events, stop = Queue(), Queue(), Event()
+        pending = list(script)
+        seen = []
+
+        def decide():
+            # Acts like the dashboard: answers each new confirmation it sees in a view snapshot.
+            while not stop.is_set():
+                try:
+                    name, value = events.get(timeout=0.05)
+                except Empty:
+                    continue
+                self.events.append((name, value))
+                if name == "view" and value.confirmation is not None and value.confirmation not in seen:
+                    seen.append(value.confirmation)
+                    if pending:
+                        decision = pending.pop(0)
+                        if decision == "stale":
+                            # Replay a confirmation for the option that was already rejected.
+                            decisions.put((seen[0], Decision.CONFIRM))
+                        elif decision is not None:
+                            decisions.put((value.confirmation, decision))
+
+        self.events = []
+        watcher = Thread(target=decide, daemon=True)
+        watcher.start()
+        guard = Timer(20, stop.set)
+        guard.start()
+        try:
+            with patch("interface.dashboard_runtime.AudioSession", lambda *args, **kwargs: audio), \
+                    patch("interface.dashboard_runtime._local", lambda settings: providers), \
+                    patch("interface.dashboard_runtime.EnergyVad"):
+                _session(options, False, decisions, events, stop, None)
+        finally:
+            guard.cancel()
+            stop.set()
+            watcher.join()
+        while True:
+            try:
+                self.events.append(events.get_nowait())
+            except Empty:
+                break
+        return audio.events, synth.markers
+
+    def test_reject_plays_next_option_privately_and_speakers_stay_locked(self):
+        played, markers = self.run_session([Decision.REJECT, None], listens=1)
+        self.assertEqual(played[:3], [("listen",), ("private", markers[OPTIONS[0]]), ("private", markers[OPTIONS[1]])])
+        self.assertNotIn("public", [event[0] for event in played])
+
+    def test_confirm_plays_that_exact_sentence_once_then_listens_again(self):
+        played, markers = self.run_session([Decision.REJECT, Decision.CONFIRM])
+        self.assertEqual(played, [
+            ("listen",), ("private", markers[OPTIONS[0]]), ("private", markers[OPTIONS[1]]),
+            ("public", markers[OPTIONS[1]]), ("listen",), ("private", markers[OPTIONS[0]]),
+        ])
+
+    def test_stale_confirmation_for_a_rejected_option_plays_nothing(self):
+        played, markers = self.run_session([Decision.REJECT, "stale", None], listens=1)
+        self.assertNotIn("public", [event[0] for event in played])
+
+    def test_reject_all_asks_privately_to_rephrase_and_listens_again(self):
+        played, markers = self.run_session([Decision.REJECT] * 3)
+        question = markers["Please say that another way."]
+        self.assertEqual(played[:6], [
+            ("listen",), ("private", markers[OPTIONS[0]]), ("private", markers[OPTIONS[1]]),
+            ("private", markers[OPTIONS[2]]), ("private", question), ("listen",),
+        ])
+        self.assertNotIn("public", [event[0] for event in played])
+
+    def test_timeout_keeps_silence_and_listens_again(self):
+        played, _ = self.run_session([None, None])
+        self.assertEqual([event[0] for event in played], ["listen", "private", "listen", "private"])
+        notices = [value for name, value in self.events if name == "notice"]
+        self.assertIn("Confirmation expired.", notices)
+
+    def test_disconnected_airpods_keep_silence_and_stop_the_session(self):
+        played, _ = self.run_session([Decision.CONFIRM], fail_preview=True)
+        self.assertEqual(played, [("listen",)])
+        views = [value for name, value in self.events if name == "view"]
+        self.assertIs(views[-1].state, State.ERROR)
+        self.assertIn("disconnected", views[-1].message)
+
+    def test_mode_label_is_buttons_when_the_motion_bridge_is_silent(self):
+        def silent_bridge(settings):
+            raise MotionError("No head motion from the AirPods bridge.")
+
+        with patch("interface.dashboard_runtime.AirPodsMotion", silent_bridge):
+            self.run_session([None], listens=1, motion=MotionSettings())
+        modes = [value for name, value in self.events if name == "mode"]
+        self.assertEqual(modes, [BUTTONS_LABEL])
+        self.assertNotEqual(BUTTONS_LABEL, MOTION_LABEL)
+
+    def test_offline_session_never_builds_cloud_clients(self):
+        def forbidden(*args, **kwargs):
+            raise AssertionError("offline mode built a cloud client")
+
+        options = SessionOptions(
+            audio=AudioSettings(), listening=ListeningSettings(), gestures=None, confirmation_seconds=30,
+            manual_seconds=5, detector="Energy", language=None, voice=None, voice_speed=None,
+            consent=(True, True, True), personalize=False, offline=True,
+        )
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test"}), \
+                patch("interface.dashboard_runtime.OpenAITranscriber", forbidden), \
+                patch("interface.dashboard_runtime.OpenAIReconstructor", forbidden), \
+                patch("interface.dashboard_runtime.OpenAISynthesizer", forbidden), \
+                patch("interface.dashboard_runtime._local", lambda settings: ("asr", "llm", "tts")):
+            self.assertEqual(_providers(options), ("asr", "llm", "tts"))
+
+
+@unittest.skipUnless(importlib.util.find_spec("customtkinter"), "dashboard extra is unavailable")
+class OfflineDashboardTests(unittest.TestCase):
+    def test_listening_starts_without_a_click_once_devices_are_known(self):
+        from tkinter import TclError
+
+        from audio.devices import WASAPI, Device
+        from interface.dashboard import Dashboard
+
+        with patch("interface.dashboard.mp.get_context") as context:
+            context.return_value.Queue.return_value.get_nowait.side_effect = Empty
+            try:
+                app = Dashboard(offline=True)
+            except TclError as exc:
+                self.skipTest(f"Tk display unavailable: {exc}")
+        self.addCleanup(app.destroy)
+        requests = context.return_value.Queue.return_value
+        self.assertEqual(app.title(), "NV1 · offline test")
+        self.assertEqual(app.mode.get(), BUTTONS_LABEL)
+        devices = [Device(1, "Headset (AirPods Pro)", WASAPI, 1, 0, 16000),
+                   Device(2, "Headphones (AirPods Pro)", WASAPI, 0, 2, 48000),
+                   Device(3, "Speakers (Realtek(R) Audio)", WASAPI, 0, 2, 48000)]
+        app.busy = ""
+        app._new_devices((devices, AudioSettings("Headset (AirPods Pro)", "Headphones (AirPods Pro)",
+                                                 "Speakers (Realtek(R) Audio)")))
+        app.update()
+        app._maybe_auto_start()
+        command, options = requests.put.call_args.args[0]
+        self.assertEqual(command, "start")
+        self.assertTrue(options.offline)
+        self.assertIsNotNone(options.motion)
+        self.assertIsNone(options.gestures)
+        requests.put.reset_mock()
+        app.busy = ""
+        app._maybe_auto_start()  # only once per launch; a stopped or failed session stays stopped
+        requests.put.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

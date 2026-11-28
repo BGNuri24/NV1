@@ -267,3 +267,67 @@ Real local inference over 100 frames measured **0.35 ms median / 0.50 ms P95** f
 - On the target PC, verify the exact AirPods WASAPI input and private output, independent speakers, and audible routing through repeated Bluetooth profile changes and AirPods disconnection. Confirm the microphone closes while previews and speaker playback run. Test for acoustic feedback after listening resumes.
 - With a working webcam, verify calibration and deliberate gestures over repeated previews and after camera unplug, replug, face loss or passersby. A driver blocked in a native read can delay physical handle release. Restart the app after camera replacement before recalibrating.
 - With an authorized API key, run representative speech through the live workflow and record per-stage and total AI latency before release. Validate fragmented and weak speech, false gesture confirmations and wrong-meaning previews with consenting users. The current host had no API credentials and exposed no selectable AirPods input or webcam for these checks.
+
+## Stage 10 — release and hackathon preparation
+
+**Status on 2026-11-28.** The Windows setup, dashboard startup, and offline demo passed verification. The full live AirPods and gesture demonstration still requires a rehearsal on the target hardware with authorized API access.
+
+- Added Windows setup and launch scripts for Python 3.11 x64. In a fresh isolated Windows copy, demo-only setup installed the desktop dependencies without creating a model directory or `.env`. Full setup downloaded both models and verified their hashes. Repeating setup preserved a modified test `.env`. Both `launch.ps1 -Check` modes passed, including `pip check`.
+- Exercised both launch commands with an automated Windows desktop probe. Demo startup ran through a rejected preview and a confirmed replacement before closing. Live startup populated its device list and closed without enabling capture or contacting OpenAI.
+- The labeled, silent offline demo shows a simulated fragment, two private previews, candidate-scoped decisions, simulated speaker delivery, and a temporary confirmed mapping. It requires a new decision when the mapping is suggested again. Demo mode opens no hardware, calls no provider, and saves no profile.
+- **125 automated tests passed** on Windows with Python 3.11.18 in 12.3 seconds. The two new native Tk tests cover the simulated private decision window, replacement preview, stale confirmation, memory reuse, and cancellation. The existing suite covers the live gate with mocked service and hardware boundaries. Git ignore checks passed for credentials, models, profiles, and recordings.
+- A repeat of the 40-run offline pipeline benchmark measured **4.43 ms median and 5.05 ms P95** local processing overhead. The benchmark mocks API transport and audio callbacks. It excludes provider wait, Bluetooth delay, and audible playback. The six-second live AI processing target remains unmeasured.
+- This PC exposed selectable WASAPI AirPods output and independent USB speaker and microphone endpoints. AirPods capture appeared only as WDM-KS. DirectShow found no webcam at indices 0–4 and there was no configured OpenAI credential. Endpoint enumeration does not establish actual routing. Before a live demo, verify microphone capture and closure, private and public routes, nod and shake behavior, camera and headset loss, recovery and feedback, and time the credentialed workflow. Clinical effectiveness remains unevaluated.
+- See the [Windows quick start](README.md#windows-quick-start), [two-minute live demo](README.md#two-minute-live-demo), and [offline backup](README.md#offline-demonstration).
+
+## Offline hands-free test mode
+
+**Status on 2026-11-28.** Implemented and passing with mocks. Not yet physically verified with AirPods, because the AirPods were not paired with this PC. AirPods head-motion gestures are blocked; see below.
+
+### AirPods Pro 3 head motion on Windows (hardware question)
+
+- **Finding:** Windows exposes no user-mode API for the AirPods AAP channel that carries head motion. Standard Bluetooth audio working is evidence for the audio routes only.
+- **Bridges found (2026-11-28):** `FIocker/aap-head-tracker` needs the third-party MagicAAP kernel driver and lists AirPods Max 2 as tested. `raab-ing/librepods-windows` describes its head-tracking decode as experimental. None lists AirPods Pro 3 as tested.
+- **This PC:** Windows listed no paired AirPods or Apple Bluetooth device, and no AirPods driver or bridge was installed. No driver was installed and no Windows security setting was changed.
+- **Exact blocker:** the AirPods are not paired, and receiving motion requires a third-party kernel driver whose installation needs the user's approval. Motion during capture/playback profile switches is therefore unverified.
+- **Ready when unblocked:** the app accepts any bridge that sends OpenTrack UDP to `127.0.0.1:4242`. Until motion streams, the mode is labeled as button-decided.
+
+### Implemented
+
+- Local Whisper `small.en` transcription (int8, CPU). Local Qwen2.5 1.5B Instruct Q4_K_M reconstruction through llama.cpp. Windows SAPI preview voice. All models are pinned by revision and SHA-256 in `scripts/setup.ps1 -Offline`.
+- The `requirements-offline.txt` pins were each released at least 14 days before 2026-11-28: `faster-whisper==1.2.1`, `ctranslate2==4.9.0`, `av==18.0.0`, `tokenizers==0.23.3`, `huggingface-hub==2.4.0`, `llama-cpp-python==0.3.36` (CPU wheel), `comtypes==1.5.0`. `pip check` passed.
+- Licences: Whisper small.en MIT, Qwen2.5 1.5B Instruct Apache-2.0. The 3B variant was not used because its licence is restrictive.
+- `launch.ps1 -Offline` sets `HF_HUB_OFFLINE=1` and starts `dashboard --offline`, which listens automatically. `launch.ps1 -Check -Offline` verifies the imports and model files.
+
+### Passed with mocks (automated)
+
+`.venv311\Scripts\python.exe -m unittest discover -s tests` ran **153 tests, all passing**: the 125 existing tests unchanged, plus 28 in `tests/test_offline_mode.py`. The session tests run the real `_session` loop, workflow and decision path with fake audio and models:
+- reject → next option privately
+- confirm → that exact sentence once on the speakers, then listen again
+- a stale confirmation for a rejected option → nothing
+- reject all → private rephrase prompt, then listen again
+- timeout → silence, then listen again
+- AirPods disconnect during the preview → silence, error and stop
+- mic closed during every playback
+- a silent motion bridge → button label
+- no cloud client even with a key set
+- automatic start without a click
+
+Real localhost UDP packets drove nod → confirm and shake → reject, ignored motion before arming, and disabled gestures after a gap.
+
+### Verified on this PC (real models, no AirPods)
+
+- With the network blocked at the socket layer and no API key, Windows speech of test phrases was transcribed and reconstructed locally:
+  - "call Mary at 5" → "I need to call Mary at 5." plus two variants
+  - "I don't want the tea" kept its negation
+  - "blah mm gah" → a request to say it another way
+- Measured after warm-up on an AMD Ryzen 3 7320U (4 cores, 13.8 GB): transcription 3.4–4.9 s for short phrases, reconstruction 1.6–2.8 s, SAPI synthesis under 1 s.
+- WASAPI listed only `Speakers (Realtek(R) Audio)` and `Microphone Array (Realtek(R) Audio)`. A 2 s recording from that mic returned pure digital silence (peak 0.0). Check **Settings → Privacy & security → Microphone → Let desktop apps access your microphone**.
+
+### Not yet verified (needs the user at the hardware)
+
+- the AirPods capture → preview → speaker loop
+- latency from the end of speech to the first preview with real speech
+- false nods during conversation
+- motion through Bluetooth profile switches
+- behavior with impaired speech, which needs consenting participants
