@@ -14,7 +14,7 @@ from numpy.typing import NDArray
 
 from audio.devices import Device, StreamFormat, negotiate_format, resolve_device
 from audio.errors import AudioCancelled, AudioDeviceError, AudioStreamError
-from audio.vad import FRAME_SECONDS, Utterance, VoiceDetector
+from audio.vad import FRAME_SECONDS, PauseCallback, Utterance, VoiceDetector
 from audio.wav import AudioClip
 from config import MAX_RECORD_SECONDS, AudioSettings, ListeningSettings
 
@@ -187,6 +187,8 @@ def _tone(frequency: int) -> AudioClip:
 def _capture_speech(
     device: Device, stream_format: StreamFormat, detector: VoiceDetector, settings: ListeningSettings,
     stop: Event, on_speech: Callable[[], None], meter: Callable[[float], None] | None = None,
+    on_pause: PauseCallback | None = None,
+    on_voiced: Callable[[], None] | None = None,
 ) -> AudioClip:
     rate = stream_format.sample_rate
     block_size = round(rate * FRAME_SECONDS)
@@ -242,9 +244,11 @@ def _capture_speech(
                 speech = detector.is_speech(mono, rate, recording=was_recording)
                 if stop.is_set():
                     break
-                clip = utterance.push(mono, speech)
+                clip = utterance.push(mono, speech, on_pause)
                 if not was_recording and utterance.recording:
                     on_speech()
+                if speech and utterance.recording and on_voiced is not None:
+                    on_voiced()
                 if clip is not None:
                     if finished.is_set():
                         failure = failure or "the microphone stopped unexpectedly"
@@ -311,6 +315,7 @@ class AudioSession:
 
     def listen_for_speech(
         self, stop: Event, detector: VoiceDetector, settings: ListeningSettings, on_speech: Callable[[], None],
+        *, on_pause: PauseCallback | None = None, on_voiced: Callable[[], None] | None = None,
     ) -> AudioClip:
         """Keep the selected input open until one utterance ends or the session stops."""
         with _stream_lock:
@@ -319,7 +324,9 @@ class AudioSession:
             device = self.microphone()
             stream_format = negotiate_format(device, "input", self.settings.sample_rate)
             try:
-                clip = _capture_speech(device, stream_format, detector, settings, stop, on_speech, self._meter)
+                clip = _capture_speech(
+                    device, stream_format, detector, settings, stop, on_speech, self._meter, on_pause, on_voiced,
+                )
             finally:
                 # Allow the Bluetooth profile change after the input has closed.
                 stop.wait(self.settings.settle_seconds)

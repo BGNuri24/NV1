@@ -40,6 +40,7 @@ STEM_REVIEW_LABEL = "AirPods sequential review or buttons"
 STEM_SCAN_SECONDS = 6.0
 # Keep the recognition and reconstruction models across voice changes.
 _local_providers: dict[OfflineSettings, tuple] = {}
+_warming_models: set[OfflineSettings] = set()
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,26 +61,44 @@ class SessionOptions:
     stem: StemMode | None = None
 
 
-def _local(settings: OfflineSettings) -> tuple:
-    """Build the offline transcriber, reconstructor and synthesizer. Imports stay lazy for cloud users."""
-    from ai.local_synthesis import offline_synthesizer
-
-    model_settings = replace(settings, voice=None, voice_speed=1.0)
-    if model_settings not in _local_providers:
+def _local_models(settings: OfflineSettings) -> tuple:
+    if settings not in _local_providers:
         from ai.local_reconstruction import LocalLlamaReconstructor
         from ai.local_transcription import LocalWhisperTranscriber
 
-        transcriber = LocalWhisperTranscriber(model_settings)
-        reconstructor = LocalLlamaReconstructor(model_settings)
-        # The microphone can open before the models are needed for the first utterance.
-        _local_providers[model_settings] = transcriber, reconstructor
-    return (*_local_providers[model_settings], offline_synthesizer(settings.voice, settings.voice_speed))
+        _local_providers[settings] = LocalWhisperTranscriber(settings), LocalLlamaReconstructor(settings)
+    return _local_providers[settings]
+
+
+def _warm_offline_models(settings: OfflineSettings) -> None:
+    models = _local_models(settings)
+    if settings in _warming_models:
+        return
+    _warming_models.add(settings)
+
+    def warm() -> None:
+        for model in models:
+            try:
+                model.warm_up()
+            except Exception:
+                # Normal inference can still retry model loading and report its precise error.
+                pass
+
+    Thread(target=warm, name="offline-model-warm-up", daemon=True).start()
+
+
+def _local(settings: OfflineSettings) -> tuple:
+    """Build the offline providers. Native Windows voice objects belong to this thread."""
+    from ai.local_synthesis import offline_synthesizer
+
+    model_settings = replace(settings, voice=None, voice_speed=1.0)
+    return (*_local_models(model_settings), offline_synthesizer(settings.voice, settings.voice_speed))
 
 
 def _providers(options: "SessionOptions") -> tuple:
     if options.offline:
         settings = OfflineSettings.load()
-        speed = options.voice_speed if options.voice_speed is not None else 1.0
+        speed = options.voice_speed if options.voice_speed is not None else settings.voice_speed
         return _local(replace(settings, voice=options.voice or settings.voice, voice_speed=speed))
     if not all(options.consent):
         raise ValueError("Enable all three cloud processing permissions in Devices to start.")
@@ -453,6 +472,8 @@ def _session(options: SessionOptions, manual: bool, decisions, events, stop, neu
     workflow = CommunicationWorkflow(
         audio, transcriber, reconstructor, synthesizer, confirmation_seconds=options.confirmation_seconds,
         personalization=personal, expose_details=True, stem_mode=stem_mode,
+        stream_options=getattr(reconstructor, "stream_options", None) if options.offline else None,
+        begin_pause_transcription=getattr(transcriber, "begin_pause_transcription", None) if options.offline else None,
     )
     finished = Event()
 
@@ -553,17 +574,25 @@ def worker(requests, decisions, events, stop) -> None:
             return
         try:
             if command == "devices":
+                configured_voice = None
+                if data:
+                    try:
+                        settings = OfflineSettings.load()
+                        configured_voice = settings.voice
+                        _warm_offline_models(replace(settings, voice=None, voice_speed=1.0))
+                    except (TranscriptionError, ReconstructionError, ValueError):
+                        # Device discovery remains usable if the offline models have not been installed.
+                        pass
                 devices = [device for device in list_devices() if device.selectable]
                 if data:
-                    from ai.local_synthesis import offline_voice_choices
-
                     try:
                         profile = ProfileStore().read()
                     except ProfileError as exc:
                         profile = None
                         events.put(("error", str(exc)))
-                    events.put(("offline_voices", (offline_voice_choices(), profile.offline_voice if profile else None,
-                                                    profile.voice_speed if profile else None)))
+                    saved_voice = profile.offline_voice if profile else None
+                    saved_speed = profile.voice_speed if profile else None
+                    events.put(("offline_voice_preferences", (saved_voice or configured_voice, saved_speed)))
                 events.put(("devices", (devices, AudioSettings.load())))
             elif command == "cameras":
                 events.put(("cameras", _cameras(stop)))

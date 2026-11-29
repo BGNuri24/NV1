@@ -1,11 +1,11 @@
 """Own one communication attempt and the only application gate to public speech."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import StrEnum, auto
 from math import isfinite
-from threading import Event, Lock
+from threading import Event, Lock, Thread
 from time import monotonic, perf_counter
 from typing import Protocol
 from uuid import UUID, uuid4
@@ -15,10 +15,10 @@ import numpy as np
 
 from ai.reconstruction import ReconstructionError, ReconstructionInput, ReconstructionResult, Suggestion
 from ai.synthesis import SynthesisError, Synthesizer
-from ai.transcription import Transcriber, TranscriptionError
+from ai.transcription import Transcript, Transcriber, TranscriptionError
 from audio.errors import AudioError
 from audio.session import AudioSession, PlaybackRoutes, validate_record_seconds
-from audio.vad import VoiceDetector
+from audio.vad import PauseCallback, VoiceDetector
 from audio.wav import AudioClip
 from config import ListeningSettings
 from personalization.profile import ProfileError
@@ -54,6 +54,13 @@ class Reconstructor(Protocol):
     def reconstruct(self, utterance: ReconstructionInput) -> ReconstructionResult: ...
 
 
+class UtteranceTranscription(Protocol):
+    offer: PauseCallback
+
+    def reuse(self, clip: AudioClip) -> Transcript | None: ...
+    def cancel(self) -> None: ...
+
+
 @dataclass(frozen=True, slots=True)
 class Confirmation:
     attempt_id: UUID
@@ -76,6 +83,7 @@ class WorkflowView:
     available_options: tuple[int, ...] = ()
     active_option: int | None = None
     stem_confirmation_option: int | None = None
+    speech_to_preview_seconds: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +96,14 @@ class _Preview:
 
 
 @dataclass(slots=True)
+class _RankedGeneration:
+    updated: Event = field(default_factory=Event)
+    done: Event = field(default_factory=Event)
+    stop: Event = field(default_factory=Event)
+    error: Exception | None = None
+
+
+@dataclass(slots=True)
 class _Attempt:
     id: UUID
     stop: Event
@@ -95,6 +111,8 @@ class _Attempt:
     rejected: set[UUID] = field(default_factory=set)
     question: str | None = None
     transcript: tuple[str, str | None] | None = None
+    generation: _RankedGeneration | None = None
+    last_voice_at: float | None = None
 
     def available_options(self) -> tuple[int, ...]:
         return tuple(index for index, item in enumerate(self.suggestions) if item.id not in self.rejected)
@@ -113,6 +131,8 @@ class CommunicationWorkflow:
         personalization: Personalization | None = None, expose_details: bool = False,
         timing_clock: Callable[[], float] = perf_counter,
         stem_mode: StemMode | None = None,
+        stream_options: Callable[[ReconstructionInput, Event], Iterator[ReconstructionResult]] | None = None,
+        begin_pause_transcription: Callable[[Event], UtteranceTranscription] | None = None,
     ) -> None:
         if not isfinite(confirmation_seconds) or not 1 <= confirmation_seconds <= 300:
             raise ValueError("Confirmation time must be between 1 and 300 seconds.")
@@ -126,6 +146,8 @@ class CommunicationWorkflow:
         self._personalization = personalization
         self._expose_details = expose_details
         self._stem_mode = stem_mode
+        self._stream_options = stream_options if stem_mode in (None, StemMode.REVIEW) else None
+        self._begin_pause_transcription = begin_pause_transcription
         self._option_announcements: dict[int, AudioClip] = {}
         self._transcript = ""
         self._candidate = ""
@@ -134,6 +156,7 @@ class CommunicationWorkflow:
         self._active_option: int | None = None
         self._processing_started: float | None = None
         self._processing_seconds: float | None = None
+        self._speech_to_preview_seconds: float | None = None
         self._stage_seconds: dict[str, float] = {}
         self._lock = Lock()
         self._state = State.IDLE
@@ -167,6 +190,7 @@ class CommunicationWorkflow:
                 preview.confirmation if preview is not None else None, self._processing_seconds,
                 tuple(self._stage_seconds.items()), self._ranked_options, available, self._active_option,
                 preview.stem_confirmation_option if preview is not None else None,
+                self._speech_to_preview_seconds,
             )
 
     def start(self, seconds: float, stop: Event | None = None) -> bool:
@@ -178,16 +202,37 @@ class CommunicationWorkflow:
 
     def start_listening(self, detector: VoiceDetector, settings: ListeningSettings, stop: Event) -> bool:
         """Capture at most one automatically detected utterance in an authorized session."""
+        pause = self._begin_pause_transcription(stop) if self._begin_pause_transcription is not None else None
+
         def capture(attempt: _Attempt) -> AudioClip:
+            options = {}
+            if pause is not None:
+                def voiced() -> None:
+                    attempt.last_voice_at = self._timing_clock()
+
+                options = {"on_pause": pause.offer, "on_voiced": voiced}
             return self._audio.listen_for_speech(
                 attempt.stop, detector, settings,
-                lambda: self._advance(attempt, State.LISTENING, State.RECORDING),
+                lambda: self._advance(attempt, State.LISTENING, State.RECORDING), **options,
             )
 
-        return self._start_capture(stop, State.LISTENING, capture)
+        def transcribe(clip: AudioClip) -> Transcript:
+            assert pause is not None
+            result = pause.reuse(clip)
+            pause.cancel()
+            if stop.is_set():
+                raise _AttemptCancelled
+            return result if result is not None else self._transcriber.transcribe(clip)
+
+        try:
+            return self._start_capture(stop, State.LISTENING, capture, transcribe if pause is not None else None)
+        finally:
+            if pause is not None:
+                pause.cancel()
 
     def _start_capture(
         self, stop: Event | None, initial: State, capture: Callable[[_Attempt], AudioClip],
+        transcribe: Callable[[AudioClip], Transcript] | None = None,
     ) -> bool:
         with self._lock:
             if self._state is not State.IDLE:
@@ -202,9 +247,10 @@ class CommunicationWorkflow:
             self._ranked_options = ()
             self._active_option = None
             self._processing_seconds = None
+            self._speech_to_preview_seconds = None
             self._processing_started = None
             self._stage_seconds.clear()
-        self._run(attempt, lambda: self._record_and_preview(attempt, initial, capture))
+        self._run(attempt, lambda: self._record_and_preview(attempt, initial, capture, transcribe))
         return True
 
     def decide(self, confirmation: Confirmation, decision: Decision) -> bool:
@@ -219,22 +265,33 @@ class CommunicationWorkflow:
             assert attempt is not None
             self._preview = None
             if decision is Decision.CONFIRM:
+                if attempt.generation is not None:
+                    attempt.generation.stop.set()
                 self._state = State.PUBLIC_PLAYBACK
             else:
                 attempt.rejected.add(preview.confirmation.candidate_id)
-                available = attempt.available_options()
-                if not available:
-                    self._finish_locked(State.CLARIFICATION_REQUIRED,
-                                        attempt.question or "Please say that another way.")
-                    return True
-                next_option = available[0]
                 self._state = State.GENERATING_AUDIO
 
         if decision is Decision.CONFIRM:
             self._run(attempt, lambda: self._deliver(attempt, preview))
         else:
-            self._run(attempt, lambda: self._preview_option(attempt, preview.routes, next_option))
+            self._run(attempt, lambda: self._preview_after_rejection(attempt, preview.routes))
         return True
+
+    def _preview_after_rejection(self, attempt: _Attempt, routes: PlaybackRoutes) -> None:
+        while True:
+            with self._lock:
+                self._check_locked(attempt, State.GENERATING_AUDIO)
+                available = attempt.available_options()
+                if available:
+                    break
+                generation = attempt.generation
+                if generation is None or generation.done.is_set():
+                    self._finish_locked(State.CLARIFICATION_REQUIRED, attempt.question or "Please say that another way.")
+                    return
+                generation.updated.clear()
+            self._wait_for_generation(attempt, generation.updated)
+        self._preview_option(attempt, routes, available[0])
 
     def select_option(self, confirmation: Confirmation, index: int, *, by_stem: bool = False) -> bool:
         """Privately preview a ranked option and issue a fresh confirmation after playback."""
@@ -299,6 +356,8 @@ class CommunicationWorkflow:
         return self._preview
 
     def _finish_locked(self, state: State, message: str) -> None:
+        if self._attempt is not None and self._attempt.generation is not None:
+            self._attempt.generation.stop.set()
         self._preview = None
         self._attempt = None
         self._message = message
@@ -350,6 +409,7 @@ class CommunicationWorkflow:
 
     def _record_and_preview(
         self, attempt: _Attempt, initial: State, capture: Callable[[_Attempt], AudioClip],
+        transcribe: Callable[[AudioClip], Transcript] | None = None,
     ) -> None:
         with self._lock:
             self._check_locked(attempt, initial)
@@ -363,7 +423,7 @@ class CommunicationWorkflow:
             self._processing_started = self._timing_clock()
         try:
             with self._measure("transcription"):
-                transcript = self._transcriber.transcribe(recording)
+                transcript = (transcribe or self._transcriber.transcribe)(recording)
         finally:
             del recording
 
@@ -385,22 +445,75 @@ class CommunicationWorkflow:
                     utterance = self._personalization.enrich(utterance)
                 except ProfileError:
                     warn("The local profile could not be read. Reconstruction continued without it.", stacklevel=1)
-            result = self._reconstructor.reconstruct(utterance)
-        if result.original_transcript != transcript.text:
-            raise ReconstructionError("The reconstruction did not match the current transcript.")
+            self._reconstruct(attempt, utterance)
         with self._lock:
             self._check_locked(attempt, State.RECONSTRUCTING)
-            if not result.suggestions:
-                self._finish_locked(State.CLARIFICATION_REQUIRED, result.clarification_question or "Please try again.")
+            if not attempt.suggestions:
+                self._finish_locked(State.CLARIFICATION_REQUIRED, attempt.question or "Please try again.")
                 return
-            attempt.suggestions = result.suggestions
-            if self._expose_details:
-                self._ranked_options = tuple(item.proposed_sentence for item in result.suggestions)
-            attempt.question = result.clarification_question
             if self._personalization is not None:
                 attempt.transcript = (transcript.text, transcript.language)
             self._state = State.GENERATING_AUDIO
         self._preview_option(attempt, routes, 0)
+
+    def _reconstruct(self, attempt: _Attempt, utterance: ReconstructionInput) -> None:
+        stream = self._stream_options
+        if stream is None:
+            result = self._reconstructor.reconstruct(utterance)
+            with self._lock:
+                self._check_locked(attempt, State.RECONSTRUCTING)
+                self._publish_options(attempt, utterance.original_transcript, result)
+            return
+
+        generation = _RankedGeneration()
+        with self._lock:
+            self._check_locked(attempt, State.RECONSTRUCTING)
+            attempt.generation = generation
+
+        def collect() -> None:
+            try:
+                for result in stream(utterance, generation.stop):
+                    with self._lock:
+                        if self._attempt is not attempt or attempt.stop.is_set() or generation.stop.is_set():
+                            break
+                        self._publish_options(attempt, utterance.original_transcript, result)
+                        if attempt.suggestions:
+                            generation.updated.set()
+            except Exception as exc:
+                generation.error = exc
+            finally:
+                with self._lock:
+                    generation.done.set()
+                    generation.updated.set()
+
+        Thread(target=collect, name="offline-options", daemon=True).start()
+        self._wait_for_generation(attempt, generation.updated)
+        with self._lock:
+            self._check_locked(attempt, State.RECONSTRUCTING)
+            if generation.error is not None and not attempt.suggestions:
+                raise generation.error
+
+    @staticmethod
+    def _wait_for_generation(attempt: _Attempt, ready: Event) -> None:
+        while not attempt.stop.is_set():
+            if ready.wait(0.025):
+                return
+        raise _AttemptCancelled
+
+    def _publish_options(self, attempt: _Attempt, transcript: str, result: ReconstructionResult) -> None:
+        if result.original_transcript != transcript:
+            raise ReconstructionError("The reconstruction did not match the current transcript.")
+        existing = tuple(item.proposed_sentence for item in attempt.suggestions)
+        incoming = tuple(item.proposed_sentence for item in result.suggestions)
+        if incoming[:len(existing)] != existing:
+            raise ReconstructionError("The reconstruction changed an earlier option.")
+        # Keep the identity the user already heard as additional options arrive.
+        attempt.suggestions += result.suggestions[len(existing):]
+        attempt.question = result.clarification_question
+        if self._expose_details:
+            self._ranked_options = incoming
+            self._alternatives = tuple(attempt.suggestions[index].proposed_sentence
+                                       for index in attempt.available_options() if index != self._active_option)
 
     def _preview_option(
         self, attempt: _Attempt, routes: PlaybackRoutes, index: int, clip: AudioClip | None = None,
@@ -428,7 +541,10 @@ class CommunicationWorkflow:
         with self._lock:
             self._check_locked(attempt, State.GENERATING_AUDIO)
             if self._processing_started is not None and self._processing_seconds is None:
-                self._processing_seconds = self._timing_clock() - self._processing_started
+                ready_at = self._timing_clock()
+                self._processing_seconds = ready_at - self._processing_started
+                if attempt.last_voice_at is not None:
+                    self._speech_to_preview_seconds = ready_at - attempt.last_voice_at
         self._advance(attempt, State.GENERATING_AUDIO, State.PRIVATE_PLAYBACK)
         with self._measure("private_playback"):
             self._audio.play_preview(routes, private_clip, attempt.stop)

@@ -20,15 +20,15 @@ import numpy as np
 
 from ai.local_reconstruction import LocalLlamaReconstructor, grounded, parse_reply
 from ai.local_synthesis import WindowsSapiSynthesizer
-from ai.local_transcription import LocalWhisperTranscriber
+from ai.local_transcription import LocalWhisperTranscriber, PauseTranscription
 from ai.reconstruction import ReconstructionConfigError, ReconstructionInput, ReconstructionResult, Suggestion
 from ai.synthesis import SynthesisError
 from ai.transcription import Transcript, TranscriptionConfigError
 from audio.errors import AudioCancelled, AudioStreamError
 from audio.wav import AudioClip
-from config import AudioSettings, ListeningSettings, MotionSettings, OfflineSettings
+from config import OFFLINE_VOICES, AudioSettings, ListeningSettings, MotionSettings, OfflineSettings
 from core.workflow import Decision, State, StemMode, WorkflowView
-from interface.dashboard_runtime import BUTTONS_LABEL, MOTION_LABEL, SessionOptions, _providers, _session
+from interface.dashboard_runtime import BUTTONS_LABEL, MOTION_LABEL, SessionOptions, _providers, _session, _warm_offline_models
 from interface.gesture_controls import GestureControls
 from interface.stem_controls import StemPress
 from personalization.profile import Profile, ProfileStore, SpeechExample
@@ -83,6 +83,48 @@ class LocalTranscriptionTests(unittest.TestCase):
             with self.assertRaisesRegex(TranscriptionConfigError, r"setup\.ps1 -Offline"):
                 LocalWhisperTranscriber(OfflineSettings(whisper_model=Path(folder)))
 
+    def test_pause_transcription_reuses_exact_audio_and_discards_a_stale_prefix(self):
+        pause_clip, final_clip = _clip(seconds=0.5), _clip(seconds=1.0)
+        decoded = []
+
+        def decode(clip, _stop):
+            decoded.append(clip.duration)
+            return Transcript("Please bring me tea.", "transcribed", "local-whisper", "test", "en",
+                              clip.duration, 0.1), True
+
+        pause = PauseTranscription(decode, Event())
+        frames = len(pause_clip.samples)
+        pause.offer(frames, lambda: pause_clip)
+        self.assertEqual(pause.reuse(pause_clip).audio_seconds, 0.5)
+        self.assertIsNone(pause.reuse(final_clip))
+        self.assertTrue(pause.offer(frames, lambda: self.fail("The same prefix should never be copied again.")))
+        pause.offer(len(final_clip.samples), lambda: final_clip)
+        self.assertEqual(pause.reuse(final_clip).audio_seconds, 1.0)
+        self.assertEqual(decoded, [0.5, 1.0])
+        pause.cancel()
+
+    def test_model_warmup_is_background_and_runs_once_per_configuration(self):
+        settings = OfflineSettings()
+        started, release, finished = Event(), Event(), Event()
+        whisper, llama = Mock(), Mock()
+
+        def wait_for_release():
+            started.set()
+            release.wait(2)
+
+        whisper.warm_up.side_effect = wait_for_release
+        llama.warm_up.side_effect = finished.set
+        with patch("interface.dashboard_runtime._local_models", return_value=(whisper, llama)), \
+                patch("interface.dashboard_runtime._warming_models", set()):
+            _warm_offline_models(settings)
+            self.assertTrue(started.wait(1))
+            _warm_offline_models(settings)
+            llama.warm_up.assert_not_called()
+            release.set()
+            self.assertTrue(finished.wait(1))
+        whisper.warm_up.assert_called_once()
+        llama.warm_up.assert_called_once()
+
 
 class LocalReconstructionTests(unittest.TestCase):
     def reconstruct(self, transcript, reply):
@@ -104,6 +146,28 @@ class LocalReconstructionTests(unittest.TestCase):
         self.assertTrue(all("Mary" in item.proposed_sentence and "5" in item.proposed_sentence
                             for item in result.suggestions))
         self.assertFalse(result.clarification_required)
+
+    def test_stream_publishes_complete_lines_and_drops_a_truncated_last_line(self):
+        received = []
+
+        def chunks():
+            for text, finish in (
+                ("1. Please call", None), (" Mary at 5.\n", None),
+                ("2. I need to call Mary at 5", None), ("", "length"),
+            ):
+                received.append(text)
+                yield {"choices": [{"delta": {"content": text}, "finish_reason": finish}]}
+
+        llama = Mock()
+        llama.create_chat_completion.return_value = chunks()
+        reconstructor = LocalLlamaReconstructor(OfflineSettings(), llm=llama)
+        utterance = ReconstructionInput(original_transcript="call Mary at 5", language="en")
+        stream = reconstructor.stream_options(utterance, Event())
+        first = next(stream)
+        self.assertEqual(len(received), 2)
+        self.assertEqual([item.proposed_sentence for item in first.suggestions], ["Please call Mary at 5."])
+        final, = stream
+        self.assertEqual([item.proposed_sentence for item in final.suggestions], ["Please call Mary at 5."])
 
     def test_duplicates_changed_numbers_and_lost_negation_are_dropped(self):
         result = self.reconstruct("no tea 2 cups", "1. I don't want tea, 2 cups.\n2. I don't want tea, 2 cups\n"
@@ -170,14 +234,29 @@ class LocalSynthesisTests(unittest.TestCase):
         with self.assertRaisesRegex(SynthesisError, "no audio"):
             synthesizer.synthesize("Water.", Event())
 
-    def test_kokoro_uses_the_selected_voice_speed_and_accent(self):
+    def test_kokoro_uses_the_selected_preset_and_custom_speed(self):
         from ai.local_synthesis import offline_synthesizer
 
-        with patch("ai.local_synthesis._kokoro_engine") as get_engine:
-            get_engine.return_value.create.return_value = np.full(400, 0.1, dtype=np.float32), 24_000
-            clip = offline_synthesizer("kokoro:bm_george", 0.85).synthesize("Water, please.", Event())
-        get_engine.return_value.create.assert_called_once_with("Water, please.", voice="bm_george", speed=0.85, lang="en-gb")
-        self.assertEqual(clip.samples.shape, (400, 1))
+        self.assertEqual(OFFLINE_VOICES, {"Heart": "kokoro:af_heart", "Michael": "kokoro:am_michael"})
+        for voice in ("af_heart", "am_michael"):
+            with self.subTest(voice=voice), patch("ai.local_synthesis._kokoro_engine") as get_engine:
+                get_engine.return_value.create.return_value = np.full(400, 0.1, dtype=np.float32), 24_000
+                clip = offline_synthesizer(f"kokoro:{voice}", 0.85).synthesize("Water, please.", Event())
+                get_engine.return_value.create.assert_called_once_with(
+                    "Water, please.", voice=voice, speed=0.85, lang="en-us",
+                )
+                self.assertEqual(clip.samples.shape, (400, 1))
+
+    def test_default_and_retired_voices_use_heart_at_the_gentler_default_speed(self):
+        from ai.local_synthesis import offline_synthesizer
+
+        for previous in (None, "kokoro:bm_george", "Microsoft Zira Desktop"):
+            with self.subTest(previous=previous), patch("ai.local_synthesis._kokoro_engine") as get_engine:
+                get_engine.return_value.create.return_value = np.full(400, 0.1, dtype=np.float32), 24_000
+                offline_synthesizer(previous).synthesize("Water, please.", Event())
+                get_engine.return_value.create.assert_called_once_with(
+                    "Water, please.", voice="af_heart", speed=0.95, lang="en-us",
+                )
 
     def test_offline_voice_sample_only_plays_through_private_route(self):
         from interface.dashboard_runtime import worker
@@ -810,6 +889,8 @@ class OfflineDashboardTests(unittest.TestCase):
     def test_listening_starts_without_a_click_once_devices_are_known(self):
         from tkinter import TclError
 
+        from customtkinter import CTkOptionMenu
+
         from audio.devices import WASAPI, Device
         from interface.dashboard import Dashboard
 
@@ -823,8 +904,13 @@ class OfflineDashboardTests(unittest.TestCase):
         requests = context.return_value.Queue.return_value
         self.assertEqual(app.title(), "NV1")
         self.assertEqual(app.mode.get(), BUTTONS_LABEL)
-        app._load_offline_voices(({"Heart · US English · Kokoro": "kokoro:af_heart"}, "kokoro:af_heart", 0.9))
-        self.assertEqual(app.access["voice"].get(), "Heart · US English · Kokoro")
+        menu = next(widget for widget in app.session_settings if isinstance(widget, CTkOptionMenu)
+                    and widget.cget("variable") is app.access["voice"])
+        self.assertEqual(menu.cget("values"), ["Heart", "Michael"])
+        self.assertEqual(app.access["voice"].get(), "Heart")
+        self.assertEqual(app.access["speed"].get(), "0.95")
+        app._load_offline_voice_preferences(("kokoro:am_michael", 0.9))
+        self.assertEqual(app.access["voice"].get(), "Michael")
         devices = [Device(1, "Headset (AirPods Pro)", WASAPI, 1, 0, 16000),
                    Device(2, "Headphones (AirPods Pro)", WASAPI, 0, 2, 48000),
                    Device(3, "Speakers (Realtek(R) Audio)", WASAPI, 0, 2, 48000)]
@@ -836,7 +922,7 @@ class OfflineDashboardTests(unittest.TestCase):
         command, options = requests.put.call_args.args[0]
         self.assertEqual(command, "start")
         self.assertTrue(options.offline)
-        self.assertEqual((options.voice, options.voice_speed), ("kokoro:af_heart", 0.9))
+        self.assertEqual((options.voice, options.voice_speed), ("kokoro:am_michael", 0.9))
         self.assertIsNotNone(options.motion)
         self.assertIsNone(options.gestures)
         app._apply_view(WorkflowView(message="Delivered."))
