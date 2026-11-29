@@ -148,8 +148,11 @@ class CalibratedAirPodsMotion(AirPodsMotion):
         self.yaw_range = yaw_range
         self.samples: deque[MotionSample] = deque(maxlen=32)
 
-    def gesture_tracker(self, sensitivity: float) -> AirPodsGestureTracker:
-        return AirPodsGestureTracker(sensitivity, pitch_range=self.pitch_range, yaw_range=self.yaw_range)
+    def gesture_tracker(self, sensitivity: float, *, verifying: bool = False) -> AirPodsGestureTracker:
+        # During setup the wearer just taught a resting pose. Keep the check near that reference
+        # so pausing at the end of a teaching movement cannot arm the next step.
+        return AirPodsGestureTracker(sensitivity, pitch_range=self.pitch_range, yaw_range=self.yaw_range,
+                                     max_rest_offset=6.0 if verifying else 30.0)
 
     def _discard_samples(self):
         super()._discard_samples()

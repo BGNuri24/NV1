@@ -603,3 +603,15 @@ Real localhost UDP packets drove nod → confirm and shake → reject, ignored m
 - Added Emma from the installed Kokoro voice bank, with British English pronunciation. Heart and Michael remain available. Emma rendered a 2.36 s sample at 24 kHz with no clipping.
 - Communication and Accessibility share the selected offline voice. The selected voice is fixed for an active session, and the Accessibility sample plays through the explicit private output.
 - All 15 targeted Windows tests passed, including switching to Emma, keeping both pickers in sync, and checking the private sample route with a mock.
+
+### Faster offline voice rendering
+
+- NV1 now prefers the full-precision Kokoro model on the CPU and still supports installations with only the previous INT8 model. Offline setup verifies the new model checksum. Heart, Michael, and Emma use the same voice bank and settings.
+- On this Windows PC, Emma rendered the same warm sample in 0.79 s with the full-precision model versus 8.74 s with INT8 at six ONNX threads. Through NV1's voice adapter, three short options rendered in 1.03 s, 0.77 s, and 0.82 s after a one-time 1.33 s model load.
+- All 229 tests and the offline launch check passed in the normal Windows session. Dashboard tests emitted Tcl callback warnings during teardown. Render benchmarks used synthetic text and in-memory audio. Live microphone and Bluetooth playback timing still need a hardware check.
+
+### AirPods calibration from a comfortable position
+
+- Removed the wearer-switch changes. Use **Devices → Calibrate AirPods** when the AirPods change wearers.
+- AirPods calibration guides the wearer to choose a comfortable resting position. The screen is only a reference for reading instructions. The glance, nod, and shake checks arm near that chosen position so a held turn after teaching cannot become the starting pose.
+- All 230 Windows tests passed, including a synthetic test of a wearer facing sideways and slightly down during setup. The updated NV1 application reopened and responded. Live calibration and confirmation with the wearer and AirPods remain pending.

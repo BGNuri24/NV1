@@ -8,6 +8,7 @@ from threading import Event
 from unittest.mock import Mock, patch
 
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 from config import AudioSettings, ListeningSettings, MotionSettings
 from core.workflow import Decision
@@ -147,6 +148,26 @@ class AirPodsTransportTests(unittest.TestCase):
 
 
 class InAppCalibrationTests(unittest.TestCase):
+    def test_verification_uses_the_chosen_rest_and_ignores_a_held_turn(self):
+        # The wearer begins calibration turned to the side and looking slightly down.
+        starting_orientation = Rotation.from_euler("xz", [70, 15], degrees=True)
+        nod = starting_orientation * Rotation.from_euler("z", 18, degrees=True)
+        turn = starting_orientation * Rotation.from_euler("x", 16, degrees=True)
+        axes = WearerAxes.calibrate(starting_orientation.as_quat(), nod.as_quat(), turn.as_quat())
+        motion = CalibratedMotionBridge(1234, axes, MotionSettings(), Queue())
+        tracker = motion.source.gesture_tracker(1.0, verifying=True)
+
+        for tick in range(25):
+            tracker.update(tick / 50, axes.pose(turn.as_quat()))
+        self.assertIs(tracker.phase, Phase.CENTER)
+        self.assertIsNone(tracker.resting_pose)
+
+        rest = axes.pose(starting_orientation.as_quat())
+        for tick in range(25, 50):
+            tracker.update(tick / 50, rest)
+        self.assertIs(tracker.phase, Phase.READY)
+        self.assertEqual(tracker.resting_pose, rest)
+
     def test_calibrated_bridge_restarts_a_stopped_reader_and_discards_old_motion(self):
         axes = Mock(pitch_range=9.0, yaw_range=11.0)
         motion = CalibratedMotionBridge(0x0123456789AB, axes, MotionSettings(), Queue())

@@ -117,7 +117,7 @@ def _forward_motion(address, pipe, connection, axes, finished, source, events):
                     notify(message)
                     return
                 attempts += 1
-                notify("Reconnecting AirPods motion. Face straight ahead when it returns.")
+                notify("Reconnecting AirPods motion. Let your head rest when it returns.")
                 finished.wait(0.5)
 
 
@@ -160,8 +160,8 @@ def guided_motion(settings, address, stop, events):
     with ExitStack() as setup:
         pipe = setup.enter_context(motion_pipe(address, cancelled=stop.is_set))
         events.put(("motion_step", MotionStep(0, "Find your resting position",
-                                             "Look at the screen and rest your head.",
-                                             "Keep both AirPods in. This step advances on its own.",
+                                             "Hold your head still in a comfortable position.",
+                                             "Face any direction. Keep both AirPods in.",
                                              CALIBRATION_STEPS, "HOLD STILL")))
         neutral, error = read_pose(pipe, stop.is_set)
         if neutral is None:

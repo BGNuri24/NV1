@@ -215,7 +215,7 @@ def read_pose(pipe, cancelled=lambda: False):
                 try:
                     return stable_orientation([sample.quaternion for sample in recent]), None
                 except ValueError:
-                    error = "Look at the screen and rest your head briefly, then choose Try again."
+                    error = "Let your head rest briefly in a comfortable position, then choose Try again."
         if monotonic() - last_motion >= 3:
             return None, "No AirPods motion. Reseat both AirPods, then choose Try again."
     return None, error
@@ -243,7 +243,7 @@ def stream_motion(pipe, axes, cancelled, publish, *, notify=print):
             last_sample = received_at
             retry_at = last_sample + 1.0
             if paused:
-                notify("Motion resumed. Face forward before trying the gesture again.")
+                notify("Motion resumed. Let your head rest before trying the gesture again.")
                 paused = False
             publish(poses)
         now = monotonic()
@@ -251,7 +251,7 @@ def stream_motion(pipe, axes, cancelled, publish, *, notify=print):
             raise RuntimeError("Motion did not resume. Reseat the AirPods and run calibration again.")
         if now >= retry_at:
             if not paused:
-                notify("Motion paused. Face forward while NV1 requests a fresh stream.")
+                notify("Motion paused. Keep both AirPods in while NV1 requests a fresh stream.")
                 paused = True
             # Keep the same service and sample interval, with a fresh RTBuddy request ID.
             pipe.send(_MOTION_START[:13] + bytes((next(request_ids),)) + _MOTION_START[14:])

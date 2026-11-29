@@ -208,6 +208,28 @@ class LocalReconstructionTests(unittest.TestCase):
 
 
 class LocalSynthesisTests(unittest.TestCase):
+    def test_kokoro_prefers_fp32_and_supports_int8_only_installations(self):
+        from ai.local_synthesis import _kokoro_engine
+
+        onnx = Mock()
+        kokoro = Mock()
+        self.addCleanup(_kokoro_engine.cache_clear)
+        with TemporaryDirectory() as directory:
+            fp32 = Path(directory) / "kokoro-v1.0.onnx"
+            int8 = Path(directory) / "kokoro-v1.0.int8.onnx"
+            int8.touch()
+            with patch.dict("sys.modules", {"onnxruntime": onnx, "kokoro_onnx": kokoro}), \
+                    patch("ai.local_synthesis.KOKORO_MODEL", fp32), \
+                    patch("ai.local_synthesis.KOKORO_INT8_MODEL", int8):
+                _kokoro_engine.cache_clear()
+                self.assertIs(_kokoro_engine(), kokoro.Kokoro.from_session.return_value)
+                self.assertEqual(onnx.InferenceSession.call_args.args[0], int8)
+
+                fp32.touch()
+                _kokoro_engine.cache_clear()
+                self.assertIs(_kokoro_engine(), kokoro.Kokoro.from_session.return_value)
+                self.assertEqual(onnx.InferenceSession.call_args.args[0], fp32)
+
     class Engine:
         def __init__(self, pcm):
             self.pcm = pcm

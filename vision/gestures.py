@@ -148,8 +148,9 @@ class GestureTracker:
 class AirPodsGestureTracker(GestureTracker):
     """Recognize a smooth nod or a side-to-side shake in the calibrated AirPods axes."""
 
-    def __init__(self, sensitivity: float, *, pitch_range: float = 16.0, yaw_range: float = 18.0) -> None:
-        self.rest = Calibration(max_neutral=30.0, hold_seconds=0.30)
+    def __init__(self, sensitivity: float, *, pitch_range: float = 16.0, yaw_range: float = 18.0,
+                 max_rest_offset: float = 30.0) -> None:
+        self.rest = Calibration(max_neutral=max_rest_offset, hold_seconds=0.30)
         super().__init__(Pose(0, 0, 0), sensitivity, movement_seconds=4.0)
         self.pitch_threshold = max(5.5, min(9.5, pitch_range * 0.55) / sensitivity)
         self.yaw_threshold = max(6.5, min(11.0, yaw_range * 0.60) / sensitivity)

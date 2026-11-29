@@ -9,7 +9,7 @@ import numpy as np
 
 from ai.synthesis import SynthesisError
 from audio.wav import AudioClip
-from config import DEFAULT_OFFLINE_VOICE_SPEED, KOKORO_MODEL, KOKORO_VOICES, resolve_offline_voice
+from config import DEFAULT_OFFLINE_VOICE_SPEED, KOKORO_INT8_MODEL, KOKORO_MODEL, KOKORO_VOICES, resolve_offline_voice
 
 SAPI_RATE = 24_000
 _SAFT_24KHZ_16BIT_MONO = 26
@@ -34,7 +34,8 @@ def _kokoro_engine():
 
         options = SessionOptions()
         options.intra_op_num_threads = min(6, cpu_count() or 4)
-        session = InferenceSession(KOKORO_MODEL, sess_options=options, providers=["CPUExecutionProvider"])
+        model = KOKORO_MODEL if KOKORO_MODEL.is_file() else KOKORO_INT8_MODEL
+        session = InferenceSession(model, sess_options=options, providers=["CPUExecutionProvider"])
         return Kokoro.from_session(session, str(KOKORO_VOICES))
     except Exception as exc:
         raise SynthesisError(r"The offline voices could not load. Run scripts\setup.ps1 -Offline and try again.") from exc

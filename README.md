@@ -20,6 +20,8 @@ Run setup once while connected to the internet. It creates `.venv311`, installs 
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -Offline
 ```
 
+If you already have NV1 installed, rerun offline setup once to get the faster Kokoro model (about 310 MiB). It uses the same Heart, Michael, and Emma voice presets.
+
 Open the desktop app.
 
 ```powershell
@@ -76,7 +78,7 @@ Offline speech detection uses Silero by default. Whisper transcribes during paus
 | **AirPods nod / shake** | Nod once after the preview when the app says **Ready** | Shake your head once |
 | **AirPods sequential review** | Squeeze the stem twice, about one second apart | Squeeze once |
 
-**AirPods head motion.** This offline mode uses WPods Service on Windows to read AirPods Pro 3 motion. Install and start the service if it is missing. Wear both earbuds, stop listening, and open **Devices → Calibrate AirPods**. Look at the screen and rest briefly. Teach NV1 with two natural nods and two natural shakes when prompted. Then follow the glance-down check and verify one nod and one shake. Select the calibrated AirPods and start listening. If you change gesture sensitivity, run **Test gestures** again. [WPods setup and hardware notes](PROGRESS.md#wpods-hardware-test-setup)
+**AirPods head motion.** This offline mode uses WPods Service on Windows to read AirPods Pro 3 motion. Install and start the service if it is missing. Wear both earbuds, stop listening, and open **Devices → Calibrate AirPods**. Hold your head still in a comfortable position facing any direction. Teach NV1 with two natural nods and two natural shakes when prompted. Return to your starting position between the glance-down, nod, and shake checks. Start listening after the guide passes. If someone else wears the AirPods, have them run **Calibrate AirPods**. Run **Test gestures** after changing sensitivity. [WPods setup and hardware notes](PROGRESS.md#wpods-hardware-test-setup)
 
 **Stem review.** In **Devices → Decide with**, select **AirPods sequential review** and run **Test AirPods buttons**. Windows must deliver the media command to NV1. Close another media app if it receives the squeeze. To launch directly into the stem test with the microphone off, run the following command. [Apple stem controls](https://support.apple.com/guide/airpods/use-controls-and-gestures-with-your-airpods-devb2c431317/web)
 
