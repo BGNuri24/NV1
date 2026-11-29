@@ -590,3 +590,16 @@ Real localhost UDP packets drove nod → confirm and shake → reject, ignored m
 - Dark surfaces and controls use one neutral charcoal palette. The panels and microphone lens render curved bevels, directional reflections, and edge refraction from an app-generated light field.
 - Windows visual checks covered all four pages at 970 × 670 and Communication at 1250 × 820. The three speech options and the confirmation controls fit at both sizes. The sampled text and button color pairs all exceeded 6:1 contrast.
 - All 17 dashboard and workflow tests passed after the material and color changes.
+
+### Simpler AirPods calibration and live recovery
+
+- Teaching takes two natural nods and two natural shakes. The app learns from both movements in each direction and uses the smaller observed range. The glance check and the final one-nod and one-shake verification remain in the guide.
+- Calibration advances as soon as the resting position is steady. Missing sensor data calls out the AirPods connection, and teaching gives a specific retry prompt if the movement is incomplete. After a missed gesture in Communication, the detector can settle at a slightly shifted resting position and wait for a new movement.
+- Synthetic checks covered a slower nod, a held glance, a changed resting position, and a missing motion stream. Testing with the wearer, AirPods and microphone remains pending.
+- The Windows suite passed all 227 tests. The slower-nod and held-glance regression also passed separately. NV1 reopened on Devices with automatic microphone capture disabled for the hardware check.
+
+### Emma and the Communication voice picker
+
+- Added Emma from the installed Kokoro voice bank, with British English pronunciation. Heart and Michael remain available. Emma rendered a 2.36 s sample at 24 kHz with no clipping.
+- Communication and Accessibility share the selected offline voice. The selected voice is fixed for an active session, and the Accessibility sample plays through the explicit private output.
+- All 15 targeted Windows tests passed, including switching to Emma, keeping both pickers in sync, and checking the private sample route with a mock.

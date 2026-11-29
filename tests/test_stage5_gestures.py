@@ -74,6 +74,27 @@ class GestureTests(unittest.TestCase):
         trace = [rest] * 16 + [replace(rest, pitch=33)] * 8 + [rest] * 20
         self.assertTrue(all(tracker.update(i * 0.04, pose) is None for i, pose in enumerate(trace)))
 
+    def test_airpods_recover_from_a_miss_at_a_slightly_shifted_resting_position(self):
+        tracker = AirPodsGestureTracker(1.0)
+        shifted = Pose(5, 0, 0)
+        mixed = [Pose(10, 10, 0)] * 4
+        nod = [replace(shifted, pitch=shifted.pitch + 13 * sin(pi * i / 20)) for i in range(21)]
+        trace = [CENTER] * 16 + mixed + [shifted] * 14 + nod + [shifted] * 12
+        detected = [(i, event) for i, pose in enumerate(trace)
+                    if (event := tracker.update(i * 0.04, pose)) is not None]
+        self.assertEqual([event for _, event in detected], [Gesture.NOD])
+        self.assertGreaterEqual(detected[0][0], 16 + len(mixed) + 14)
+
+    def test_airpods_tell_a_slow_nod_from_a_held_glance(self):
+        down = [14 * i / 12 for i in range(13)]
+        up = [14 * (1 - i / 29) for i in range(1, 30)]
+        for pause, expected in (([], [Gesture.NOD]), ([14, 14.1, 14.2, 13.95] * 4, [])):
+            tracker = AirPodsGestureTracker(1.0, pitch_range=11, yaw_range=12)
+            trace = [0] * 15 + down + pause + up + [0] * 12
+            detected = [event for i, angle in enumerate(trace)
+                        if (event := tracker.update(i * 0.04, Pose(angle, 0, 0))) is not None]
+            self.assertEqual(detected, expected)
+
     def test_nod_and_shake_require_two_excursions_and_a_return(self):
         self.assertEqual(detect(movement("pitch")), [Gesture.NOD])
         self.assertEqual(detect(movement("yaw", -20)), [Gesture.SHAKE])

@@ -65,7 +65,7 @@ For repeat launches, set `SECOND_VOICE_INPUT_DEVICE`, `SECOND_VOICE_PRIVATE_DEVI
 2. Listen to the full private preview. Use **Replay** to hear it again. In modes that allow direct selection, use **Preview** or press **1**, **2**, or **3** to hear another option.
 3. Select **Confirm and speak** to send that preview to the PC speakers. Select **Reject preview** to hear the next option privately. The default keyboard shortcuts are **Ctrl+Enter** and **Ctrl+R**.
 
-Stop listening to change voice or sensitivity in **Accessibility**. Offline mode offers **Heart** and **Michael**, with a private AirPods sample button. The **Speech-ending silence** setting gives the speaker more time between fragments. **Speech end to preview ready** measures from the last detected speech to when the app hands the preview to playback. Bluetooth startup can add time.
+Stop listening to switch voices with **Voice** on Communication or **Speech voice** in Accessibility. Offline mode offers **Heart**, **Michael**, and **Emma**, a British English voice. Use **Preview voice in AirPods** in Accessibility to hear a private sample. The **Speech-ending silence** setting gives the speaker more time between fragments. **Speech end to preview ready** measures from the last detected speech to when the app hands the preview to playback. Bluetooth startup can add time.
 
 Offline speech detection uses Silero by default. Whisper transcribes during pauses, Qwen proposes sentences, and Kokoro reads the previews. In standard offline mode, the first full option can play while the other options finish.
 
@@ -76,7 +76,7 @@ Offline speech detection uses Silero by default. Whisper transcribes during paus
 | **AirPods nod / shake** | Nod once after the preview when the app says **Ready** | Shake your head once |
 | **AirPods sequential review** | Squeeze the stem twice, about one second apart | Squeeze once |
 
-**AirPods head motion.** This offline mode uses WPods Service on Windows to read AirPods Pro 3 motion. Install and start the service if it is missing. With both earbuds in, stop listening and open **Devices → Calibrate AirPods**. Follow the prompts for resting position, regular and smaller nods and shakes, and an ordinary glance down. Give **one nod and one shake** in the final verification, then select the calibrated AirPods and start listening. If you change gesture sensitivity, run **Test gestures** again. [WPods setup and hardware notes](PROGRESS.md#wpods-hardware-test-setup)
+**AirPods head motion.** This offline mode uses WPods Service on Windows to read AirPods Pro 3 motion. Install and start the service if it is missing. Wear both earbuds, stop listening, and open **Devices → Calibrate AirPods**. Look at the screen and rest briefly. Teach NV1 with two natural nods and two natural shakes when prompted. Then follow the glance-down check and verify one nod and one shake. Select the calibrated AirPods and start listening. If you change gesture sensitivity, run **Test gestures** again. [WPods setup and hardware notes](PROGRESS.md#wpods-hardware-test-setup)
 
 **Stem review.** In **Devices → Decide with**, select **AirPods sequential review** and run **Test AirPods buttons**. Windows must deliver the media command to NV1. Close another media app if it receives the squeeze. To launch directly into the stem test with the microphone off, run the following command. [Apple stem controls](https://support.apple.com/guide/airpods/use-controls-and-gestures-with-your-airpods-devb2c431317/web)
 
