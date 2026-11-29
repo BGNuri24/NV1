@@ -68,6 +68,52 @@ class ReleaseDemoTests(unittest.TestCase):
         self.assertFalse(any(app.meter.history))
         self.assertEqual(app.peak_label.cget("text"), "— dBFS")
 
+    def test_pages_keep_their_scroll_position_when_switching_tabs(self):
+        from customtkinter import CTkFrame
+
+        app = self.app
+        app.geometry("970x670")
+        for name, page in app.pages.items():
+            app._show(name)
+            app.update()
+            self.assertLessEqual(page.content.winfo_width(), page.winfo_width())
+        page = app.pages["Memory"]
+        CTkFrame(page.content, height=400).pack(fill="x")
+        app.update()
+        page._mouse_wheel_all(SimpleNamespace(widget=page.content, delta=-120))
+        deadline = monotonic() + 1
+        while page.motion and monotonic() < deadline:
+            app.update()
+            sleep(0.01)
+        self.assertGreater(page._parent_canvas.yview()[0], 0)
+        app._show("Devices")
+        app.update()
+        self.assertIsNone(page.motion)
+        app._show("Memory")
+        app.update()
+        self.assertGreater(page._parent_canvas.yview()[0], 0)
+
+    def test_current_option_raises_while_other_options_stay_scrollable(self):
+        app = self.app
+        long_option = " ".join(["Please bring me a coffee with milk."] * 16)
+        view = WorkflowView(state=State.PRIVATE_PLAYBACK, ranked_options=(long_option, "Coffee, please."),
+                            active_option=1)
+        app.update()
+        app._apply_view(view)
+        first, current, _ = app.option_layers
+        self.assertFalse(first.active)
+        self.assertTrue(current.active)
+        widget = app.option_rows[0][2]
+        app.update()
+        widget.yview_moveto(1)
+        app.update()
+        scroll_position = widget.yview()
+        self.assertGreater(scroll_position[0], 0)
+        app._apply_view(view)
+        app.update()
+        self.assertEqual(widget.yview(), scroll_position)
+        self.assertEqual(app.confirm.cget("state"), "disabled")
+
     def test_confirmation_timer_tracks_only_the_active_preview(self):
         app = self.app
         app.busy = "start"

@@ -1,5 +1,6 @@
 import io
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext, redirect_stdout
 from dataclasses import replace
 from threading import Event
@@ -51,6 +52,55 @@ class WorkflowTests(unittest.TestCase):
         self.workflow = CommunicationWorkflow(
             self.audio, self.transcriber, self.reconstructor, self.synthesizer, clock=lambda: self.now,
         )
+
+    def test_first_streamed_option_can_be_confirmed_while_alternatives_are_pending(self):
+        stopped = Event()
+        result = self.reconstructor.reconstruct.return_value
+
+        def stream(_utterance, stop):
+            yield result.model_copy(update={"suggestions": self.suggestions[:1]})
+            if stop.wait(2):
+                stopped.set()
+
+        workflow = CommunicationWorkflow(
+            self.audio, self.transcriber, self.reconstructor, self.synthesizer, stream_options=stream,
+        )
+        self.assertTrue(workflow.start(1))
+        token = workflow.pending_confirmation
+        self.assertEqual(token.candidate_id, self.suggestions[0].id)
+        self.audio._play_confirmed.assert_not_called()
+        self.assertTrue(workflow.decide(token, Decision.CONFIRM))
+        self.assertTrue(stopped.wait(1))
+        self.assertIs(self.audio._play_confirmed.call_args.args[1], self.audio.play_preview.call_args.args[1])
+        self.reconstructor.reconstruct.assert_not_called()
+
+    def test_shake_waits_for_next_streamed_option_without_waiting_for_last_option(self):
+        second = Event()
+        result = self.reconstructor.reconstruct.return_value
+
+        def stream(_utterance, stop):
+            yield result.model_copy(update={"suggestions": self.suggestions[:1]})
+            if second.wait(2):
+                # Adapters may assign fresh IDs to their ranked snapshots.
+                changed = self.suggestions[0].model_copy(update={"id": uuid4()})
+                yield result.model_copy(update={"suggestions": (changed, self.suggestions[1])})
+            stop.wait(3)
+
+        workflow = CommunicationWorkflow(
+            self.audio, self.transcriber, self.reconstructor, self.synthesizer, stream_options=stream,
+        )
+        self.assertTrue(workflow.start(1))
+        first_token = workflow.pending_confirmation
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            rejecting = pool.submit(workflow.decide, first_token, Decision.REJECT)
+            second.set()
+            self.assertTrue(rejecting.result(timeout=1))
+        new_token = workflow.pending_confirmation
+        self.assertEqual(new_token.candidate_id, self.suggestions[1].id)
+        self.assertFalse(workflow.decide(first_token, Decision.CONFIRM))
+        self.audio._play_confirmed.assert_not_called()
+        self.assertTrue(workflow.decide(new_token, Decision.CONFIRM))
+        self.audio._play_confirmed.assert_called_once()
 
     def test_full_pipeline_requires_valid_confirmation_and_reuses_preview_audio(self):
         states = []

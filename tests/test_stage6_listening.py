@@ -69,6 +69,30 @@ class SegmentationTests(unittest.TestCase):
                 break
         self.assertEqual(clip.duration, 1)
 
+    def test_early_phrase_uses_the_exact_same_samples_as_its_pause_snapshot(self):
+        self.push(VOICE, True, 30)
+        captured = {}
+        clip = None
+
+        def ready(frames, snapshot):
+            if frames not in captured:
+                captured[frames] = snapshot()
+            return True
+
+        for _ in range(self.utterance.early_silence - 1):
+            self.assertIsNone(self.utterance.push(QUIET, False, ready))
+        clip = self.utterance.push(QUIET, False, ready)
+        self.assertLess(self.utterance.quiet, self.utterance.silence)
+        np.testing.assert_array_equal(clip.samples, captured[len(clip.samples)].samples)
+
+    def test_slow_talker_keeps_the_full_pause_after_a_long_internal_gap(self):
+        self.push(VOICE, True, 24)
+        self.push(QUIET, False, self.utterance.silence - 2)
+        self.push(VOICE, True, 24)
+        for _ in range(self.utterance.silence - 1):
+            self.assertIsNone(self.utterance.push(QUIET, False, lambda *_: True))
+        self.assertIsNotNone(self.utterance.push(QUIET, False, lambda *_: True))
+
     def test_fallback_calibrates_to_steady_noise_and_gain_can_help_weak_speech(self):
         detector = EnergyVad(0.003)
         fan = np.full_like(QUIET, 0.005)

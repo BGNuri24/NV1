@@ -35,7 +35,7 @@ If the AirPods input fails the check, a tested Windows microphone with the AirPo
 
 ## Offline hands-free test mode
 
-Your real microphone, with every model running on this PC. The mode needs no API key and no internet after setup. Transcription uses Whisper `small.en` (English only) through faster-whisper. Interpretation uses Qwen2.5 1.5B Instruct through llama.cpp. Speech uses [Kokoro](https://github.com/thewh1teagle/kokoro-onnx) or an installed Windows voice. Setup downloads about 1.75 GB once and checks every model file by SHA-256.
+Your real microphone, with every model running on this PC. The mode needs no API key and no internet after setup. Transcription uses Whisper `small.en` (English only) through faster-whisper. Interpretation uses Qwen2.5 1.5B Instruct through llama.cpp. Speech uses one of two [Kokoro](https://github.com/thewh1teagle/kokoro-onnx) voices. Setup downloads about 1.75 GB once and checks every model file by SHA-256.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -Offline
@@ -61,9 +61,15 @@ This opens **NV1** on the Devices page with **AirPods sequential review** select
 
 **AirPods single-press scan** reads each available option privately and waits up to six seconds before moving on. Press once to choose the current option and once more after the confirmation prompt. **AirPods stem presses** uses the earbuds' built-in rapid press patterns. In that mode, repeat the same pattern after the confirmation prompt.
 
+### Offline response time
+
+In the offline dashboard, NV1 warms its local models when the app opens. During automatic listening, it starts transcribing at short pauses and keeps listening in case you continue. A clear, complete phrase can end the recording up to about 0.7 seconds sooner. Fragmented speech or a long pause earlier in the sentence keeps the longer wait you set in **Accessibility → Speech-ending silence**.
+
+With buttons, nod and shake, or sequential stem review, the AirPods read the first complete option as soon as it is ready. The other options appear as they become available. A rejection advances as soon as the next option is ready. Confirming releases only the exact sentence you heard. **Speech end to preview ready** measures from the last detected speech to the moment NV1 hands the prepared preview to playback. Bluetooth startup adds time after that measurement.
+
 ### Choose an offline voice
 
-Stop listening and open **Accessibility → Speech voice**. Choose from 28 English Kokoro voices or voices installed with Windows. **Preview voice in AirPods** plays a short sample through the selected private output. The chosen voice and speed apply the next time you start listening. To keep the selection across restarts, use **Memory → Save profile**.
+Stop listening and open **Accessibility → Speech voice**. Choose **Heart** for a lighter voice or **Michael** for a deeper voice. Both speak English and use a slightly slower default pace. **Preview voice in AirPods** plays a short sample through the selected private output. The chosen voice and speed apply the next time you start listening. To keep the selection across restarts, use **Memory → Save profile**. A saved voice outside the two choices opens as Heart. Your saved speed still applies.
 
 The AirPods stem maps these presses to Play/Pause, Next, and Previous. NV1 accepts Windows media commands addressed to its own session, including commands from a media keyboard. If a pattern goes to another app, close that app and try the device test again. [Apple's stem controls](https://support.apple.com/guide/airpods/use-controls-and-gestures-with-your-airpods-devb2c431317/web)
 

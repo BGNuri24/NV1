@@ -555,3 +555,26 @@ Real localhost UDP packets drove nod → confirm and shake → reject, ignored m
 - The active tab indicator travels between tabs. The confirmation bar tracks time remaining on the current preview and clears when that preview is submitted, changed, or expires.
 - Windows visual checks used synthetic microphone readings in both themes and verified contrast, tab alignment, and all three speech previews at 970 × 670.
 - All 15 targeted Windows dashboard tests passed, including the confirmation timer and AirPods scan selection. NV1 reopened on Devices.
+
+### Faster offline conversation turns
+
+- The first complete ranked option can play privately while later options are generated in the background. Rejecting can wait for the next option alone, and confirming cancels outstanding generation. A confirmation is valid for one exact, fully played preview. Modes that announce all available stem patterns still prepare that list together.
+- The offline dashboard warms Whisper and Qwen in the background during startup. Whisper begins bounded decoding at short pauses during automatic capture. It reuses a result only if it covers the final audio, and a confident, complete phrase can use a shorter endpointing wait. Earlier long gaps in a turn delay early endpointing.
+- In two software benchmarks using installed local models, synthetic speech, and simulated audio endpoints, time from speech end to preview readiness fell from 15.19 s to 12.58 s and from 15.03 s to 11.51 s. Kokoro synthesis still took roughly 9 s in those turns. The dashboard exposes the readiness metric so future checks can distinguish speech processing from Bluetooth startup.
+- The Windows test suite ran 222 tests. 214 passed, including seven new regression tests. Eight graphical tests were skipped because Tk could not initialize Tcl in the test process.
+- The offline dashboard opened and responded in the regular Windows desktop session. A follow-up run of 36 targeted tests passed.
+- Physical AirPods playback and the adaptive pause behavior with the wearer remain to be tested on the updated build.
+
+### Two offline voices
+
+- Accessibility offers Heart and Michael from the installed Kokoro model. The offline default pace is 0.95×. Saved speeds still apply, and retired voice selections open as Heart.
+- Both presets rendered a complete 24 kHz sample offline. In two renders each, synthesis took 7.8–9.6 s on this PC. Physical AirPods playback and the wearer's preference remain to be checked.
+- All 223 tests passed in the Windows desktop session, including the two-choice picker, saved preferences, and private voice preview routing.
+
+### Layered dashboard and scrolling
+
+- Communication uses a wider animated microphone panel and three staggered, independently scrollable speech options. The current preview lifts above the other layers, and confirmation remains alongside the transcript.
+- Devices, Accessibility, and Memory group their controls into two columns with the same light and dark mint palette. All four pages have smooth scrolling and retain their scroll position between tabs.
+- Windows layout checks with simulated speech verified all four pages in both themes at 970 × 670. All three candidate sentences fit alongside the confirmation controls at that size. A wider window keeps the content centered.
+- All 225 Windows tests passed, including page scrolling and preserving an option's scroll position while its preview is active.
+- Removed the decorative wave from all four page headers. All 10 Windows dashboard tests passed after the change.
