@@ -37,7 +37,9 @@ class ReleaseDemoTests(unittest.TestCase):
             sleep(0.005)
         self.assertIs(self.app.view.state, expected)
 
-    def test_theme_switch_and_microphone_meter_follow_the_current_view(self):
+    def test_glass_theme_and_microphone_meter_follow_the_current_view(self):
+        from customtkinter import get_appearance_mode
+
         from interface.dashboard import VOICE_SURFACE
 
         app = self.app
@@ -50,13 +52,10 @@ class ReleaseDemoTests(unittest.TestCase):
             sleep(0.005)
         self.assertGreater(app.meter.level, 0)
 
-        for index, theme in ((1, "Dark"), (0, "Light")):
-            app._set_theme(theme)
-            app.update()
-            self.assertEqual(app.theme_control.get(), theme)
-            self.assertEqual(app.meter.cget("background"), VOICE_SURFACE[index])
-            self.assertEqual(app.visible_page, "Communication")
-            self.assertIs(app.view.state, State.LISTENING)
+        self.assertEqual(get_appearance_mode(), "Dark")
+        self.assertEqual(app.meter.cget("background"), VOICE_SURFACE)
+        self.assertEqual(app.visible_page, "Communication")
+        self.assertIs(app.view.state, State.LISTENING)
 
         app._apply_view(WorkflowView(state=State.TRANSCRIBING))
         app._meter(0.25)
@@ -115,12 +114,15 @@ class ReleaseDemoTests(unittest.TestCase):
         self.assertEqual(app.confirm.cget("state"), "disabled")
 
     def test_confirmation_timer_tracks_only_the_active_preview(self):
+        from interface.dashboard import PRIMARY
+
         app = self.app
         app.busy = "start"
         token = Confirmation(uuid4(), uuid4(), 130)
         with patch("interface.dashboard.monotonic", return_value=100):
             app._apply_view(WorkflowView(state=State.AWAITING_CONFIRMATION, confirmation=token))
         self.assertAlmostEqual(app.gate_timer.get(), 1)
+        self.assertEqual(app.confirm.cget("fg_color"), PRIMARY)
         with patch("interface.dashboard.monotonic", return_value=115):
             app._update_gate()
         self.assertAlmostEqual(app.gate_timer.get(), 0.5)

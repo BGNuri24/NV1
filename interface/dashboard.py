@@ -14,6 +14,7 @@ from tkinter import BooleanVar, Canvas, StringVar, TclError, Text, messagebox
 from uuid import uuid4
 
 import customtkinter as ctk
+from PIL import ImageTk
 from pydantic import ValidationError
 
 from config import (
@@ -23,33 +24,36 @@ from config import (
 from core.workflow import Confirmation, Decision, State, StemMode, WorkflowView
 from interface.airpods_calibration import MotionStep
 from interface.dashboard_runtime import BUTTONS_LABEL, SessionOptions, airpods_status, worker
+from interface.glass import glass_surface, voice_backdrop
 from interface.stem_controls import StemControlsError, StemPress, StemPressCounter, WindowsStemControls
 from personalization.profile import Profile
 
 
-BG = ("#EFF3F1", "#111514")
-CARD = ("#FFFFFF", "#1D2421")
-FIELD = ("#E7EDE9", "#202925")
-EDGE = ("#C9D8D0", "#3A4B43")
-TEXT = ("#141A17", "#F0F7F3")
-MUTED = ("#4A6054", "#AEC3B7")
-ACCENT = ("#9FE7C6", "#81DEAF")
-ACCENT_HOVER = ("#89DBB5", "#A0EDC7")
-ACCENT_INK = ("#175E46", "#A6EDC9")
-ACCENT_TEXT = "#10251A"
-ACTIVE_FIELD = ("#DAF5E8", "#263F34")
-VOICE_SURFACE = ("#DCEFE5", "#183028")
-VOICE_GRID = ("#D1E8DB", "#2A493B")
-VOICE_GLOW = ("#C4EBD5", "#325E47")
-VOICE_CORE = ("#145942", "#A0EDC5")
-VOICE_ICON = ("#F1FFF7", "#143728")
-CONTROL = ("#EEF2F0", "#26352C")
-CONTROL_HOVER = ("#DFE9E3", "#35483C")
-THEME_SELECTED = ("#C6EED9", "#315D47")
-DISABLED = ("#F0F3F1", "#212B25")
-LAYER_DEPTH = ("#CFDED5", "#293C32")
-ORANGE = ("#8B4C0C", "#EDBA81")
-RED = ("#A53338", "#FF9498")
+BG = "#121212"
+CARD = "#232324"
+FIELD = "#1B1B1C"
+EDGE = "#545454"
+TEXT = "#EEECEA"
+MUTED = "#BDBAB7"
+ACCENT = "#C5C1BC"
+ACCENT_INK = "#DDD9D4"
+ACTIVE_FIELD = "#30302F"
+VOICE_SURFACE = "#232323"
+VOICE_GRID = "#494847"
+VOICE_GLOW = "#43413F"
+VOICE_CORE = "#3C3A38"
+VOICE_ICON = "#ECE7E1"
+CONTROL = "#2A2928"
+CONTROL_HOVER = "#3A3938"
+PRIMARY = "#4A4743"
+PRIMARY_HOVER = "#5A554F"
+PRIMARY_EDGE = "#948C81"
+NAV_SELECTED = "#363532"
+DISABLED = "#222223"
+DISABLED_TEXT = "#A4A09C"
+LAYER_DEPTH = "#191919"
+ORANGE = "#F2CF97"
+RED = "#FFAEAD"
 DEMO_TRANSCRIPT = "cof… mi, please"
 DEMO_MILK = "Could I have some milk, please?"
 DEMO_COFFEE = "Could I have coffee with milk, please?"
@@ -128,22 +132,20 @@ def label(parent, text="", *, size=14, bold=False, color=TEXT, **kwargs):
     return ctk.CTkLabel(parent, text=text, font=font, text_color=color, anchor="w", justify="left", **kwargs)
 
 
-def card(parent):
-    return ctk.CTkFrame(parent, fg_color=CARD, corner_radius=19)
-
-
 def button(parent, text, command, *, primary=False, width=132):
     return ctk.CTkButton(
-        parent, text=text, command=command, width=width, height=40, corner_radius=12,
-        fg_color=ACCENT if primary else CONTROL, hover_color=ACCENT_HOVER if primary else CONTROL_HOVER,
-        text_color=ACCENT_TEXT if primary else TEXT, text_color_disabled=MUTED,
+        parent, text=text, command=command, width=width, height=40, corner_radius=19, border_width=1,
+        fg_color=PRIMARY if primary else CONTROL, hover_color=PRIMARY_HOVER if primary else CONTROL_HOVER,
+        border_color=PRIMARY_EDGE if primary else EDGE,
+        text_color=TEXT, text_color_disabled=DISABLED_TEXT,
         font=("Segoe UI", 14, "bold"),
     )
 
 
 def set_enabled(control, enabled, *, primary=False):
     control.configure(state="normal" if enabled else "disabled",
-                      fg_color=(ACCENT if primary else CONTROL) if enabled else DISABLED)
+                      fg_color=(PRIMARY if primary else CONTROL) if enabled else DISABLED,
+                      border_color=(PRIMARY_EDGE if primary else EDGE) if enabled else DISABLED)
 
 
 def text_box(parent, height, *, size=15, surface=FIELD, text_padding=8):
@@ -162,18 +164,35 @@ def render_text(widget, value):
     widget.configure(state="disabled")
 
 
-def blend(start, end, amount):
-    def channels(color):
-        return (int(color[offset:offset + 2], 16) for offset in (1, 3, 5))
+class GlassPanel(ctk.CTkFrame):
+    def __init__(self, parent, *, fg_color=CARD, corner_radius=22, **kwargs):
+        self.glass_size = None
+        self.glass_image = None
+        super().__init__(parent, fg_color=fg_color, corner_radius=corner_radius, **kwargs)
 
-    return "#" + "".join(f"{round(a + (b - a) * amount):02x}" for a, b in zip(channels(start), channels(end)))
+    def _draw(self, no_color_updates=False):
+        super()._draw(no_color_updates)
+        canvas = self._canvas
+        if not canvas.winfo_exists():
+            return
+        width = round(self._apply_widget_scaling(self._current_width))
+        height = round(self._apply_widget_scaling(self._current_height))
+        if min(width, height) < 4:
+            return
+        radius = min(round(self._apply_widget_scaling(self._corner_radius)), width // 2, height // 2)
+        shape = width, height, radius, self._fg_color
+        if shape != self.glass_size:
+            self.glass_size = shape
+            self.glass_image = ImageTk.PhotoImage(glass_surface(*shape), master=canvas)
+            canvas.delete("glass")
+            canvas.create_image(0, 0, image=self.glass_image, anchor="nw", tags="glass")
+        canvas.tag_raise("glass")
 
 
-def section(parent, title):
-    group = ctk.CTkFrame(parent, fg_color="transparent")
+def section(parent, title, *, glass=True):
+    group = GlassPanel(parent, corner_radius=21) if glass else ctk.CTkFrame(parent, fg_color="transparent")
     heading = ctk.CTkFrame(group, fg_color="transparent")
-    heading.pack(fill="x", padx=14, pady=(9, 4))
-    ctk.CTkFrame(heading, width=4, height=21, corner_radius=2, fg_color=ACCENT).pack(side="left", padx=(0, 9))
+    heading.pack(fill="x", padx=14, pady=(9, 4) if glass else (4, 2))
     label(heading, title, size=18, bold=True).pack(side="left")
     ctk.CTkFrame(heading, width=1, height=1, corner_radius=0, fg_color=EDGE).pack(
         side="left", fill="x", expand=True, padx=(13, 0),
@@ -196,7 +215,7 @@ class PageScroll(ctk.CTkScrollableFrame):
 
     def __init__(self, parent):
         super().__init__(parent, fg_color=BG, corner_radius=0, scrollbar_button_color=EDGE,
-                         scrollbar_button_hover_color=ACCENT_INK)
+                         scrollbar_button_hover_color=PRIMARY_EDGE)
         self.target = None
         self.motion = None
         self.grid_columnconfigure((0, 2), weight=1, uniform="margin")
@@ -261,8 +280,8 @@ class PageScroll(ctk.CTkScrollableFrame):
 
 class OptionLayer(ctk.CTkFrame):
     def __init__(self, parent):
-        super().__init__(parent, fg_color=LAYER_DEPTH, corner_radius=15)
-        self.surface = ctk.CTkFrame(self, fg_color=CARD, bg_color=BG, corner_radius=15)
+        super().__init__(parent, fg_color=LAYER_DEPTH, corner_radius=19)
+        self.surface = GlassPanel(self, bg_color=BG, corner_radius=19)
         self.surface.pack(fill="x", padx=(0, 4), pady=(0, 3))
         self.active = False
         self.depth = 4
@@ -274,7 +293,8 @@ class OptionLayer(ctk.CTkFrame):
             return
         self.active = active
         self.surface.configure(fg_color=ACTIVE_FIELD if active else CARD)
-        self.configure(fg_color=THEME_SELECTED if active else LAYER_DEPTH)
+        self.configure(fg_color=NAV_SELECTED if active else LAYER_DEPTH)
+        self.surface.configure(bg_color=BG)
         if self.motion is None and self.winfo_viewable():
             self._step()
         elif not self.winfo_viewable():
@@ -311,18 +331,22 @@ class AudioMeter(Canvas):
     BAR_COUNT = 24
 
     def __init__(self, parent):
-        super().__init__(parent, height=106, width=1, highlightthickness=0, bg=VOICE_SURFACE[0])
+        super().__init__(parent, height=106, width=1, highlightthickness=0, bg=VOICE_SURFACE)
         self.level = self.target = 0.0
         self.state = State.IDLE
         self.history = deque([0.0] * self.BAR_COUNT, maxlen=self.BAR_COUNT)
         self.animation = None
-        self.contours = [self.create_line(0, 0, 0, 0, smooth=True, width=1) for _ in range(6)]
+        self.reflection = self.create_image(0, 0, anchor="nw")
+        self.reflection_image = None
+        self.reflection_size = None
         self.guides = [self.create_line(0, 0, 0, 0, dash=(2, 5)) for _ in range(3)]
         self.trace = [self.create_line(0, 0, 0, 0, smooth=True, width=2, state="hidden") for _ in range(4)]
         self.bars = [self.create_line(0, 0, 0, 0, capstyle="round") for _ in range(self.BAR_COUNT * 2)]
         self.rings = [self.create_oval(0, 0, 0, 0) for _ in range(3)]
         self.orbit = [self.create_oval(0, 0, 0, 0, outline="", state="hidden") for _ in range(3)]
-        self.core = self.create_oval(0, 0, 0, 0, outline="")
+        self.core = self.create_image(0, 0)
+        self.core_image = None
+        self.core_diameter = None
         self.glyph = [self.create_line(0, 0, 0, 0, capstyle="round") for _ in range(4)]
         self.bind("<Configure>", lambda _: self.draw())
         self.bind("<Map>", lambda _: self._start_animation())
@@ -377,29 +401,18 @@ class AudioMeter(Canvas):
         width, height = self.winfo_width(), self.winfo_height()
         if width < 42:
             return
-        tone = int(ctk.get_appearance_mode() == "Dark")
-        self.configure(bg=VOICE_SURFACE[tone])
         center, middle = width / 2, height / 2
         reach = min(center - 18, 555)
         gap = min(48, height * 0.61, reach * 0.4)
         step = (reach - gap) / (self.BAR_COUNT - 1)
-        moving = self.state not in (State.IDLE, State.ERROR, State.CLARIFICATION_REQUIRED)
-        phase = monotonic() * 1.55 if moving else 0
-        for index, path in enumerate(self.contours):
-            points = []
-            for node in range(31):
-                segment = node / 30
-                x = center - reach + 2 * reach * segment
-                envelope = sin(pi * segment)
-                wave = cos(9 * segment + phase + index * 0.48)
-                y = middle + height * envelope * ((index - 2.5) * 0.085 + (0.13 + self.level * 0.21) * wave)
-                points.extend((x, y))
-            self.coords(path, *points)
-            self.itemconfigure(path, fill=blend(VOICE_SURFACE[tone], ACCENT_INK[tone], 0.09 + index * 0.025))
+        if (width, height) != self.reflection_size:
+            self.reflection_size = width, height
+            self.reflection_image = ImageTk.PhotoImage(voice_backdrop(width, height, VOICE_SURFACE), master=self)
+            self.itemconfigure(self.reflection, image=self.reflection_image)
         for index, guide in enumerate(self.guides, start=-1):
             y = middle + index * height * 0.29
             self.coords(guide, center - reach, y, center + reach, y)
-            self.itemconfigure(guide, fill=VOICE_GRID[tone])
+            self.itemconfigure(guide, fill=VOICE_GRID)
         active = any(self.history)
         for wing, direction in enumerate((-1, 1)):
             top, lower = [], []
@@ -410,31 +423,35 @@ class AudioMeter(Canvas):
                 bar = self.bars[wing * self.BAR_COUNT + distance]
                 self.coords(bar, x, middle - radius, x, middle + radius)
                 fill = VOICE_GRID if strength < 0.02 else ACCENT_INK if distance < 9 else ACCENT
-                self.itemconfigure(bar, fill=fill[tone], width=min(5, max(2, int(step * 0.40))))
+                self.itemconfigure(bar, fill=fill, width=min(5, max(2, int(step * 0.40))))
                 top.extend((x, middle - radius - 2))
                 lower.extend((x, middle + radius + 2))
             for item, points in zip(self.trace[wing * 2:wing * 2 + 2], (top, lower)):
                 self.coords(item, *points)
-                self.itemconfigure(item, fill=VOICE_GLOW[tone], state="normal" if active else "hidden")
-        self._draw_core(center, middle, min(22, height * 0.26), tone)
+                self.itemconfigure(item, fill=VOICE_GLOW, state="normal" if active else "hidden")
+        self._draw_core(center, middle, min(22, height * 0.26))
 
-    def _draw_core(self, x, y, radius, tone):
+    def _draw_core(self, x, y, radius):
         working = self.state in VOICE_PROCESSING
         previewing = self.state in (State.PRIVATE_PLAYBACK, State.PUBLIC_PLAYBACK)
         for index, ring in enumerate(self.rings, start=1):
             pulse = (0.11 * sin(monotonic() * 3 - index) if self.state is not State.IDLE else 0)
             spread = radius * (1 + 0.19 * index + self.level * (index + 2) * 0.064 + pulse)
             self.coords(ring, x - spread, y - spread, x + spread, y + spread)
-            self.itemconfigure(ring, outline=(VOICE_GLOW if index == 1 else VOICE_GRID)[tone], width=1)
+            self.itemconfigure(ring, outline=VOICE_GLOW if index == 1 else VOICE_GRID, width=1)
         for index, dot in enumerate(self.orbit):
             angle = monotonic() * 3.8 + index * 2 * pi / 3
             distance = radius * 1.47
             dx = x + distance * cos(angle)
             dy = y + distance * sin(angle)
             self.coords(dot, dx - 2, dy - 2, dx + 2, dy + 2)
-            self.itemconfigure(dot, fill=ACCENT_INK[tone], state="normal" if working or previewing else "hidden")
-        self.coords(self.core, x - radius, y - radius, x + radius, y + radius)
-        self.itemconfigure(self.core, fill=VOICE_CORE[tone])
+            self.itemconfigure(dot, fill=ACCENT_INK, state="normal" if working or previewing else "hidden")
+        diameter = max(4, round(2 * radius))
+        if diameter != self.core_diameter:
+            self.core_diameter = diameter
+            self.core_image = ImageTk.PhotoImage(glass_surface(diameter, diameter, diameter // 2, VOICE_CORE), master=self)
+            self.itemconfigure(self.core, image=self.core_image)
+        self.coords(self.core, x, y)
         glyph = (
             (x, y - 6, x, y + 1),
             (x - 7, y, x - 7, y + 3, x - 4, y + 6, x + 4, y + 6, x + 7, y + 3, x + 7, y),
@@ -443,12 +460,12 @@ class AudioMeter(Canvas):
         )
         for index, (line, points) in enumerate(zip(self.glyph, glyph)):
             self.coords(line, *points)
-            self.itemconfigure(line, fill=VOICE_ICON[tone], width=6 if index == 0 else 1.5, smooth=index == 1)
+            self.itemconfigure(line, fill=VOICE_ICON, width=6 if index == 0 else 1.5, smooth=index == 1)
 
 
 class NavigationRail(Canvas):
     def __init__(self, parent):
-        super().__init__(parent, height=3, width=1, highlightthickness=0, bg=CARD[0])
+        super().__init__(parent, height=2, width=1, highlightthickness=0, bg=CARD)
         self.indicator = self.create_rectangle(0, 0, 0, 0, outline="")
         self.position = None
         self.animation = None
@@ -479,9 +496,7 @@ class NavigationRail(Canvas):
 
     def _draw(self, position):
         self.position = position
-        tone = int(ctk.get_appearance_mode() == "Dark")
-        self.configure(bg=CARD[tone])
-        self.itemconfigure(self.indicator, fill=ACCENT_INK[tone])
+        self.itemconfigure(self.indicator, fill=ACCENT_INK)
         self.coords(self.indicator, position[0], 0, position[1], self.winfo_height())
 
     def destroy(self):
@@ -492,27 +507,29 @@ class NavigationRail(Canvas):
 
 class MotionGuide(ctk.CTkToplevel):
     def __init__(self, parent, close):
-        super().__init__(parent, fg_color=CARD)
+        super().__init__(parent, fg_color=BG)
         self.title("AirPods calibration")
         self.transient(parent)
-        self.geometry(f"520x370+{parent.winfo_rootx() + 85}+{parent.winfo_rooty() + 55}")
+        self.geometry(f"536x386+{parent.winfo_rootx() + 85}+{parent.winfo_rooty() + 55}")
         self.resizable(False, False)
         self.protocol("WM_DELETE_WINDOW", close)
         self.bind("<Escape>", lambda _: close())
         self.bind("<Return>", lambda _: self.primary.invoke() if self.primary.winfo_manager() else None)
-        self.step = label(self, size=15, bold=True, color=ACCENT_INK)
+        surface = GlassPanel(self)
+        surface.pack(fill="both", expand=True, padx=8, pady=8)
+        self.step = label(surface, size=15, bold=True, color=ACCENT_INK)
         self.step.pack(fill="x", padx=26, pady=(22, 4))
-        self.progress = ctk.CTkProgressBar(self, height=7, fg_color=EDGE, progress_color=ACCENT)
+        self.progress = ctk.CTkProgressBar(surface, height=7, fg_color=EDGE, progress_color=ACCENT)
         self.progress.pack(fill="x", padx=26, pady=(0, 16))
-        self.heading = label(self, size=29, bold=True)
+        self.heading = label(surface, size=29, bold=True)
         self.heading.pack(fill="x", padx=26)
-        self.cue = label(self, size=15, bold=True, color=ACCENT_INK)
+        self.cue = label(surface, size=15, bold=True, color=ACCENT_INK)
         self.cue.pack(fill="x", padx=26, pady=(7, 0))
-        self.instruction = label(self, size=18, wraplength=465)
+        self.instruction = label(surface, size=18, wraplength=465)
         self.instruction.pack(fill="x", padx=26, pady=(5, 3))
-        self.detail = label(self, size=14, color=MUTED, wraplength=465)
+        self.detail = label(surface, size=14, color=MUTED, wraplength=465)
         self.detail.pack(fill="x", padx=26)
-        actions = ctk.CTkFrame(self, fg_color="transparent")
+        actions = ctk.CTkFrame(surface, fg_color="transparent")
         actions.pack(side="bottom", fill="x", padx=26, pady=22)
         self.primary = button(actions, "", None, primary=True, width=150)
         self.secondary = button(actions, "Cancel", close, width=100)
@@ -556,7 +573,7 @@ class MotionGuide(ctk.CTkToplevel):
 
 class Dashboard(ctk.CTk):
     def __init__(self, *, demo=False, offline=False, airpods_stem=False):
-        ctk.set_appearance_mode("light")
+        ctk.set_appearance_mode("dark")
         super().__init__(fg_color=BG)
         self.geometry("1150x820")
         self.minsize(970, 670)
@@ -621,12 +638,12 @@ class Dashboard(ctk.CTk):
     def _build(self):
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(1, weight=1)
-        self.navigation = ctk.CTkFrame(self, fg_color=CARD, corner_radius=0)
-        self.navigation.grid(row=0, column=0, sticky="ew")
+        self.navigation = GlassPanel(self, corner_radius=22)
+        self.navigation.grid(row=0, column=0, pady=(6, 0))
         links = ctk.CTkFrame(self.navigation, fg_color="transparent")
-        links.pack(fill="x", padx=30, pady=8)
+        links.pack(fill="x", padx=10, pady=(6, 2))
         self.navigation_rail = NavigationRail(self.navigation)
-        self.navigation_rail.pack(fill="x")
+        self.navigation_rail.pack(fill="x", padx=12, pady=(0, 5))
         self.navigation_rail.bind("<Configure>", lambda _: self.navigation_rail.point_to(self.tabs[self.visible_page])
                                   if self.visible_page else None)
         self.main = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
@@ -640,7 +657,7 @@ class Dashboard(ctk.CTk):
             ("Memory", self._build_memory, 96),
         ):
             nav = button(links, name, lambda page=name: self._show(page), width=width)
-            nav.configure(height=36)
+            nav.configure(height=32)
             nav.pack(side="left", padx=(0, 4))
             self.tabs[name] = nav
             page = PageScroll(self.main)
@@ -648,21 +665,7 @@ class Dashboard(ctk.CTk):
             build(page.content)
         if self.demo:
             label(links, "Simulated demo", size=12, bold=True, color=ORANGE).pack(side="right", padx=(12, 0))
-        self.theme_control = ctk.CTkSegmentedButton(
-            links, values=["Light", "Dark"], command=self._set_theme, height=32,
-            fg_color=CONTROL, selected_color=THEME_SELECTED, selected_hover_color=THEME_SELECTED,
-            unselected_color=CONTROL, unselected_hover_color=CONTROL_HOVER,
-            text_color=TEXT, font=("Segoe UI", 12, "bold"),
-        )
-        self.theme_control.set(ctk.get_appearance_mode())
-        self.theme_control.pack(side="right", padx=(12, 0))
         self._show("Devices" if self.airpods_stem else "Communication")
-
-    def _set_theme(self, theme):
-        ctk.set_appearance_mode(theme)
-        self.theme_control.set(theme)
-        self.meter.draw()
-        self.navigation_rail.point_to(self.tabs[self.visible_page])
 
     def _fit_voice_panel(self, event):
         if event.widget is self:
@@ -679,8 +682,9 @@ class Dashboard(ctk.CTk):
         self.visible_page = name
         for key, page in self.pages.items():
             page.pack_forget()
-            self.tabs[key].configure(fg_color=ACTIVE_FIELD if name == key else CARD,
-                                     hover_color=ACCENT if name == key else CONTROL,
+            self.tabs[key].configure(fg_color=NAV_SELECTED if name == key else CARD,
+                                     hover_color=CONTROL_HOVER if name == key else CONTROL,
+                                     border_color=EDGE if name == key else CARD,
                                      text_color=ACCENT_INK if name == key else MUTED)
         self.pages[name].pack(fill="both", expand=True, padx=(15, 11), pady=(4, 7))
         if name == "Communication":
@@ -691,15 +695,15 @@ class Dashboard(ctk.CTk):
 
     def _heading(self, parent, title, description=None):
         header = ctk.CTkFrame(parent, fg_color="transparent")
-        header.pack(fill="x", padx=13, pady=(5, 8))
+        header.pack(fill="x", padx=13, pady=(5, 6))
         label(header, title, size=35, bold=True).pack(anchor="w", pady=(3, 0))
         if description:
             label(header, description, size=14, color=MUTED, wraplength=570).pack(anchor="w")
 
     def _build_session(self, page):
         self._heading(page, "Communication")
-        hero = ctk.CTkFrame(page, fg_color=VOICE_SURFACE, corner_radius=24)
-        hero.pack(fill="x", padx=12, pady=(0, 9))
+        hero = GlassPanel(page, fg_color=VOICE_SURFACE, corner_radius=27)
+        hero.pack(fill="x", padx=12, pady=(0, 6))
         hero.grid_columnconfigure(0, weight=1)
         session = ctk.CTkFrame(hero, fg_color="transparent")
         session.grid(row=0, column=0, sticky="w", padx=(16, 8), pady=(7, 1))
@@ -722,7 +726,7 @@ class Dashboard(ctk.CTk):
             action.configure(height=36)
 
         self.voice_panel = ctk.CTkFrame(hero, fg_color=VOICE_SURFACE, corner_radius=16)
-        self.voice_panel.grid(row=1, column=0, columnspan=2, sticky="ew", padx=10, pady=(1, 8))
+        self.voice_panel.grid(row=1, column=0, columnspan=2, sticky="ew", padx=20, pady=(1, 8))
         self.meter_caption = ctk.CTkFrame(self.voice_panel, fg_color="transparent")
         self.meter_caption.pack(anchor="center", pady=(3, 0))
         label(self.meter_caption, "Microphone level", size=13, bold=True, color=ACCENT_INK).pack(side="left")
@@ -739,7 +743,7 @@ class Dashboard(ctk.CTk):
 
         speech = ctk.CTkFrame(row, fg_color="transparent")
         speech.grid(row=0, column=0, sticky="new", padx=(0, 14))
-        transcript_group = section(speech, "Raw speech-to-text")
+        transcript_group = section(speech, "Raw speech-to-text", glass=False)
         transcript_group.pack(fill="x", pady=(0, 3))
         self.transcript = text_box(transcript_group, 40, size=17, surface=BG, text_padding=4)
         self.transcript.pack(fill="x", padx=4)
@@ -758,13 +762,13 @@ class Dashboard(ctk.CTk):
             select.configure(height=29, corner_radius=14)
             select.pack(side="right")
             self.option_buttons.append(select)
-            option = text_box(layer.surface, 38, size=17, surface=CARD, text_padding=4)
-            option.pack(fill="x", padx=(3, 10))
+            option = text_box(layer.surface, 33, size=17, surface=CARD, text_padding=4)
+            option.pack(fill="x", padx=(11, 12), pady=(0, 5))
             self.option_rows.append((title, heading, option))
 
         side = ctk.CTkFrame(row, fg_color="transparent")
         side.grid(row=0, column=1, sticky="new")
-        gate = card(side)
+        gate = GlassPanel(side)
         gate.pack(fill="x")
         label(gate, "Confirmation", size=17, bold=True).pack(fill="x", padx=16, pady=(12, 2))
         self.public_label = label(gate, "Speakers · Locked", size=14, bold=True, fg_color=FIELD, corner_radius=11, padx=11)
@@ -814,13 +818,13 @@ class Dashboard(ctk.CTk):
                                        dropdown_fg_color=CARD, dropdown_hover_color=ACTIVE_FIELD,
                                        dropdown_text_color=TEXT, text_color=TEXT, text_color_disabled=MUTED,
                                        corner_radius=10, font=("Segoe UI", 14))
-        widget.pack(fill="x", padx=16, pady=(0, 2))
+        widget.pack(fill="x", padx=16, pady=(0, 7))
         return widget
 
     def _switch(self, parent, text, variable, command=None):
         switch = ctk.CTkCheckBox(parent, text=text, variable=variable, command=command,
                                  text_color=TEXT, font=("Segoe UI", 14), border_color=MUTED,
-                                 fg_color=ACCENT, hover_color=ACCENT_HOVER, checkmark_color=ACCENT_TEXT)
+                                 fg_color=PRIMARY, hover_color=PRIMARY_HOVER, checkmark_color=TEXT)
         switch.pack(fill="x", padx=16, pady=7)
         return switch
 
@@ -841,7 +845,7 @@ class Dashboard(ctk.CTk):
                 routes, "Decide with", self.decide_with, [*STEM_MODES, AIRPODS_MOTION, BUTTONS_ONLY],
             ))
             label(routes, textvariable=self.stem_test_status, size=13, color=MUTED,
-                  wraplength=600).pack(fill="x", padx=16, pady=(2, 0))
+                  wraplength=600).pack(fill="x", padx=16, pady=(2, 10))
         else:
             self.camera_menu = self._field(routes, "Camera", self.camera, ["Off", *(f"Camera {index}" for index in range(5))])
             self.session_settings.append(self.camera_menu)
@@ -946,7 +950,7 @@ class Dashboard(ctk.CTk):
                            ("custom_vocabulary", "Custom vocabulary"), ("common_expressions", "Common expressions")):
             label(vocabulary, title, size=13, bold=True).pack(fill="x", padx=16, pady=(8, 0))
             entry = text_box(vocabulary, 42, size=13)
-            entry.pack(fill="x", padx=16)
+            entry.pack(fill="x", padx=16, pady=(0, 7))
             self.hints[key] = entry
         data = section(left, "Confirmed speech mappings")
         data.pack(fill="x", pady=(13, 0))

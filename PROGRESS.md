@@ -578,3 +578,15 @@ Real localhost UDP packets drove nod → confirm and shake → reject, ignored m
 - Windows layout checks with simulated speech verified all four pages in both themes at 970 × 670. All three candidate sentences fit alongside the confirmation controls at that size. A wider window keeps the content centered.
 - All 225 Windows tests passed, including page scrolling and preserving an option's scroll position while its preview is active.
 - Removed the decorative wave from all four page headers. All 10 Windows dashboard tests passed after the change.
+
+### Single glass theme
+
+- NV1 uses one graphite and silver palette across Communication, Devices, Accessibility, Memory, and AirPods calibration. The floating navigation, voice panel, and layered speech options share rounded surfaces and a reflective edge. The appearance selector was removed.
+- Windows checks with simulated speech verified all four pages at 970 × 670, including all three candidates and the confirmation controls. The transcript, preview, session labels, and action buttons were checked for text contrast.
+- All 225 Windows tests passed, and the updated offline dashboard reopened and responded on the desktop.
+
+### Smoked charcoal glass
+
+- Dark surfaces and controls use one neutral charcoal palette. The panels and microphone lens render curved bevels, directional reflections, and edge refraction from an app-generated light field.
+- Windows visual checks covered all four pages at 970 × 670 and Communication at 1250 × 820. The three speech options and the confirmation controls fit at both sizes. The sampled text and button color pairs all exceeded 6:1 contrast.
+- All 17 dashboard and workflow tests passed after the material and color changes.
