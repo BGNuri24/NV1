@@ -148,6 +148,15 @@ def set_enabled(control, enabled, *, primary=False):
                       border_color=(PRIMARY_EDGE if primary else EDGE) if enabled else DISABLED)
 
 
+def option_menu(parent, variable, values, *, width=140, height=38, corner_radius=10):
+    return ctk.CTkOptionMenu(
+        parent, variable=variable, values=values, width=width, height=height,
+        fg_color=FIELD, button_color=CONTROL, button_hover_color=CONTROL_HOVER,
+        dropdown_fg_color=CARD, dropdown_hover_color=ACTIVE_FIELD, dropdown_text_color=TEXT,
+        text_color=TEXT, text_color_disabled=MUTED, corner_radius=corner_radius, font=("Segoe UI", 14),
+    )
+
+
 def text_box(parent, height, *, size=15, surface=FIELD, text_padding=8):
     return ctk.CTkTextbox(parent, height=height, fg_color=surface, text_color=TEXT,
                           border_width=0, corner_radius=11,
@@ -547,7 +556,7 @@ class MotionGuide(ctk.CTkToplevel):
 
     def show(self, step: MotionStep):
         self.step.configure(text=f"Step {step.number} of {step.total}" if step.number else "AirPods calibration")
-        self.progress.set(step.number / step.total)
+        self.progress.set(max(0, step.number - 1) / step.total)
         self.heading.configure(text=step.title)
         self.cue.configure(text=step.cue, text_color=ORANGE if step.cue in ("HOLD STILL", "KEEP LOOKING DOWN",
                                                                            "READING MOTION") else ACCENT_INK)
@@ -600,6 +609,7 @@ class Dashboard(ctk.CTk):
         self.audio_controls = []
         self.profile_controls = []
         self.session_settings = []
+        self.access = {"voice": StringVar(value=DEFAULT_OFFLINE_VOICE_LABEL if self.offline else "marin")}
         self.visible_page = ""
         self.gate_controls = None
         self.gate_duration = 0.0
@@ -716,6 +726,12 @@ class Dashboard(ctk.CTk):
         label(session, size=12, color=MUTED, textvariable=self.airpods).pack(anchor="w")
         actions = ctk.CTkFrame(hero, fg_color="transparent")
         actions.grid(row=0, column=1, sticky="e", padx=(8, 16), pady=(7, 1))
+        if self.offline:
+            label(actions, "Voice", size=12, color=MUTED).pack(side="left", padx=(0, 7))
+            voice = option_menu(actions, self.access["voice"], list(OFFLINE_VOICES),
+                                width=104, height=34, corner_radius=16)
+            voice.pack(side="left", padx=(0, 12))
+            self.session_settings.append(voice)
         self.start_button = button(actions, "Start listening", lambda: self._start(False), primary=True, width=125)
         self.start_button.pack(side="left", padx=(0, 8))
         self.manual_button = button(actions, "Record once", lambda: self._start(True), width=113)
@@ -813,11 +829,7 @@ class Dashboard(ctk.CTk):
                                     dropdown_text_color=TEXT, text_color=TEXT, text_color_disabled=MUTED,
                                     border_width=0, corner_radius=10, font=("Segoe UI", 14))
         else:
-            widget = ctk.CTkOptionMenu(parent, variable=variable, values=values, height=38,
-                                       fg_color=FIELD, button_color=CONTROL, button_hover_color=CONTROL_HOVER,
-                                       dropdown_fg_color=CARD, dropdown_hover_color=ACTIVE_FIELD,
-                                       dropdown_text_color=TEXT, text_color=TEXT, text_color_disabled=MUTED,
-                                       corner_radius=10, font=("Segoe UI", 14))
+            widget = option_menu(parent, variable, values)
         widget.pack(fill="x", padx=16, pady=(0, 7))
         return widget
 
@@ -898,7 +910,6 @@ class Dashboard(ctk.CTk):
         speech.pack(fill="x")
         controls.pack(fill="x")
         capture.pack(fill="x", pady=(17, 0))
-        self.access = {}
         for key, title, value, choices in (
             ("language", "Speech language · two-letter code", "auto", ["auto", "en", "bg", "es", "fr", "de", "it"]),
             ("voice", "Speech voice", DEFAULT_OFFLINE_VOICE_LABEL if self.offline else "marin",
@@ -911,8 +922,9 @@ class Dashboard(ctk.CTk):
             ("detector", "Automatic speech detector", "Silero", ["Silero", "Energy"]),
             ("shortcut", "Manual keyboard confirmation", "Ctrl+Enter / Ctrl+R", ["Ctrl+Enter / Ctrl+R", "F8 / F9"]),
         ):
-            variable = StringVar(value=value)
-            self.access[key] = variable
+            if key not in self.access:
+                self.access[key] = StringVar(value=value)
+            variable = self.access[key]
             settings = {"sensitivity": controls, "deadline": controls, "shortcut": controls,
                         "gain": capture, "detector": capture}.get(key, speech)
             control = self._field(settings, title, variable, choices, editable=key == "language")
@@ -1102,7 +1114,7 @@ class Dashboard(ctk.CTk):
         if self.motion_guide is None:
             self.motion_guide = MotionGuide(self, self._close_motion_guide)
         self.motion_ready = False
-        self.motion_guide.show(MotionStep(0, "Connecting to AirPods", "Wear both AirPods and keep them connected."))
+        self.motion_guide.show(MotionStep(0, "Connecting to AirPods", "Put both AirPods in your ears."))
         self.motion_status.set("Checking the AirPods connection…")
         self._request("motion_setup", (settings, self._selection(self.private), recalibrate))
 
@@ -1407,6 +1419,8 @@ class Dashboard(ctk.CTk):
                 gate = f"Your decision · {seconds:.0f} s"
         elif token is not None and token == self.sent:
             gate = "Decision sent"
+        elif self.view.state is State.IDLE:
+            gate = "Start listening to get a private preview"
         else:
             gate = "Waiting for a private preview"
         if gate != self.gate_label.cget("text"):
@@ -1513,8 +1527,10 @@ class Dashboard(ctk.CTk):
                         self.motion_guide.finish("Calibration cancelled", "You can try again when you’re ready.",
                                                  "Try again", self._test_airpods_motion)
                     elif self.motion_ready:
-                        self.motion_status.set("AirPods gestures ready. Nod to speak or shake gently to skip.")
-                        self.motion_guide.finish("AirPods gestures ready", "Nod to speak. Shake gently to skip.",
+                        self.motion_status.set("After the preview, wait for Ready. Nod to speak or shake to skip.")
+                        self.motion_guide.progress.set(1)
+                        self.motion_guide.finish("AirPods gestures ready",
+                                                 "After each preview, wait for Ready. Nod to speak or shake to skip.",
                                                  "Start listening", self._start_after_motion_test)
                     else:
                         self.motion_guide.finish("Let’s try again", self.motion_status.get(),

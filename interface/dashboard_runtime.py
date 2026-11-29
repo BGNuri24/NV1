@@ -268,9 +268,13 @@ def _motion_prompt(controls: GestureControls) -> str:
     if controls.failed:
         return "AirPods motion unavailable. Use the buttons."
     if not controls.seen_face:
+        if controls.trace.samples:
+            return "Face the screen and rest your head briefly."
+        if monotonic() - controls.after >= 2:
+            return "Waiting for AirPods motion. Reseat both earbuds or use the buttons."
         return "Waiting for AirPods motion."
     if tracker.phase is Phase.CENTER:
-        return "Hold your head still for a moment."
+        return "Face the screen and rest your head briefly."
     if tracker.phase is Phase.READY:
         return "Ready · Nod to speak, shake to skip"
     return "Reading your head movement…"
@@ -278,10 +282,11 @@ def _motion_prompt(controls: GestureControls) -> str:
 
 def _check_ordinary_motion(controls, stop, notify, show_step) -> bool:
     """Require a real held glance to finish without either decision firing."""
-    deadline = monotonic() + 35.0
+    started = monotonic()
+    deadline = started + 18.0
     controls.arm(Confirmation(uuid4(), uuid4(), deadline))
-    status = MotionStep(3, "Check an ordinary glance", "Look at the screen and rest your head briefly.",
-                        "This checks that an everyday glance keeps the preview private.",
+    status = MotionStep(3, "Check a glance down", "Look at the screen and rest your head.",
+                        "We’ll check that an everyday glance keeps the preview private.",
                         CALIBRATION_STEPS, "HOLD STILL")
     shown = None
     origin = held_since = returned_since = last_at = None
@@ -304,7 +309,7 @@ def _check_ordinary_motion(controls, stop, notify, show_step) -> bool:
                     pitch = abs(pose.pitch - origin.pitch)
                     yaw = abs(pose.yaw - origin.yaw)
                     if returning:
-                        if pitch <= 2.7 and yaw <= 3.5:
+                        if pitch <= max(2.7, controls.tracker.pitch_threshold * 0.55) and yaw <= 4.5:
                             if returned_since is None:
                                 returned_since = last_at
                             elif last_at - returned_since >= 0.25:
@@ -320,12 +325,15 @@ def _check_ordinary_motion(controls, stop, notify, show_step) -> bool:
                         held_since = None
             step = status
             if returning:
-                step = replace(status, cue="LOOK BACK UP", instruction="Look back at the screen and let your head rest.")
+                step = replace(status, cue="LOOK BACK UP", instruction="Look back at the screen. Pause here briefly.")
             elif held_since is not None:
-                step = replace(status, cue="KEEP LOOKING DOWN", instruction="Stay there until the instruction changes.")
+                step = replace(status, cue="KEEP LOOKING DOWN", instruction="Stay there for a moment.")
             elif origin is not None:
                 step = replace(status, cue="LOOK DOWN",
-                               instruction="Lower your chin as if reading something below the screen.")
+                               instruction="Look down and stay there until you see Look back up.")
+            elif not controls.seen_face and monotonic() - started >= 2:
+                step = replace(status, cue="WAITING FOR AIRPODS",
+                               instruction="Check that both AirPods are in your ears and connected.")
             if step != shown:
                 show_step(step)
                 shown = step
@@ -333,7 +341,10 @@ def _check_ordinary_motion(controls, stop, notify, show_step) -> bool:
     finally:
         controls.disarm()
     if not stop.is_set():
-        notify("The glance check did not finish. Follow Look down, Keep looking down, and Look back up in order.")
+        if returning:
+            notify("The glance check is waiting for you to look back up. Choose Try again and follow each cue.")
+        else:
+            notify("The glance check needs one look down and back up. Choose Try again to repeat the check.")
     return False
 
 
@@ -361,7 +372,7 @@ def _test_airpods_motion(settings: MotionSettings, stop, notify, *, source=None,
         missing = {Decision.CONFIRM: "nod", Decision.REJECT: "shake"}
         feedback = ""
         attempt_started = monotonic()
-        deadline = attempt_started + 45
+        deadline = attempt_started + 22
         token = Confirmation(uuid4(), uuid4(), deadline)
         last_step = None
         last_phase = Phase.CENTER
@@ -394,7 +405,7 @@ def _test_airpods_motion(settings: MotionSettings, stop, notify, *, source=None,
                     feedback = ""
                     last_phase = Phase.CENTER
                     attempt_started = monotonic()
-                    deadline = attempt_started + 45
+                    deadline = attempt_started + 22
                     token = Confirmation(uuid4(), uuid4(), deadline)
                     controls.arm(token)
                 elif controls.failed:
@@ -412,13 +423,15 @@ def _test_airpods_motion(settings: MotionSettings, stop, notify, *, source=None,
                     if thorough:
                         name = missing[expected]
                         if tracker.phase is Phase.CENTER:
-                            cue, instruction = "HOLD STILL", "Look ahead comfortably. Wait for MOVE NOW."
+                            cue, instruction = "HOLD STILL", "Look at the screen and pause briefly."
+                            if not controls.seen_face and monotonic() - attempt_started >= 2:
+                                cue = "WAITING FOR AIRPODS"
+                                instruction = "Check that both AirPods are in your ears and connected."
                         elif tracker.phase is Phase.READY:
                             cue = "MOVE NOW"
-                            instruction = ("Dip your chin and lift it back in one smooth motion." if name == "nod" else
-                                           "Turn toward one shoulder, then the other, keeping your chin level.")
+                            instruction = ("Nod yes once." if name == "nod" else "Shake no once, side to side.")
                         else:
-                            cue, instruction = "READING MOTION", "Finish the movement and relax your head."
+                            cue, instruction = "READING MOTION", "Finish the movement and look back at the screen."
                         if tracker.phase is Phase.CENTER and last_phase in (Phase.FIRST, Phase.OPPOSITE, Phase.RETURN):
                             feedback = _GESTURE_HINTS.get(tracker.miss, "Movement missed. Rest briefly and try again.")
                         hint = feedback or (f"Waiting for a clear {name}." if monotonic() - attempt_started >= 5 else "")
@@ -538,7 +551,7 @@ def _session(options: SessionOptions, manual: bool, decisions, events, stop, neu
                     if options.offline and controls is not None:
                         events.put(("mode", MOTION_LABEL))
                 _decide(workflow, controls, decisions, stop, stem_mode=stem_mode,
-                        gesture_feedback=gesture_feedback if motion_source is not None else None,
+                        gesture_feedback=gesture_feedback if options.motion is not None else None,
                         trace=notify if motion_trace_enabled() else None)
                 view = workflow.view()
                 events.put(("view", view))

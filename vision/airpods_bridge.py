@@ -1,5 +1,6 @@
 """Windows WPods transport and live AirPods pose forwarding."""
 
+from collections import deque
 from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
@@ -195,20 +196,28 @@ def read_frames(pipe, deadline):
 
 
 def read_pose(pipe, cancelled=lambda: False):
-    error = "Waiting for a steady pose."
-    for _ in range(4):
+    error = "Still waiting for motion. Reseat both AirPods and try again."
+    deadline = monotonic() + 8.0
+    last_motion = monotonic()
+    recent = deque(maxlen=28)
+    while monotonic() < deadline:
         if cancelled():
             raise InterruptedError("Motion test cancelled.")
-        samples = [
-            sample.quaternion
-            for frame in read_frames(pipe, monotonic() + 1.0)
-            for sample in motion_samples(frame)
-            if sample.quaternion is not None
-        ]
-        try:
-            return stable_orientation(samples), None
-        except ValueError as exc:
-            error = str(exc)
+        for frame in read_frames(pipe, min(deadline, monotonic() + 0.12)):
+            for sample in motion_samples(frame):
+                if sample.quaternion is None or (recent and sample.timestamp_ns <= recent[-1].timestamp_ns):
+                    continue
+                if recent and sample.timestamp_ns - recent[-1].timestamp_ns > MAX_GAP * 1e9:
+                    recent.clear()
+                recent.append(sample)
+                last_motion = monotonic()
+            if len(recent) >= 20 and recent[-1].timestamp_ns - recent[0].timestamp_ns >= 350_000_000:
+                try:
+                    return stable_orientation([sample.quaternion for sample in recent]), None
+                except ValueError:
+                    error = "Look at the screen and rest your head briefly, then choose Try again."
+        if monotonic() - last_motion >= 3:
+            return None, "No AirPods motion. Reseat both AirPods, then choose Try again."
     return None, error
 
 

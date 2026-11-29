@@ -157,15 +157,22 @@ def repeated_direction(
             raise ValueError("Use a smaller movement and keep repeating.")
         return None
 
-    low_band, high_band = low + span * 0.22, high - span * 0.22
-    previous, pending, since, reversals = 0, 0, 0, 0
+    low_band, high_band = low + span * 0.30, high - span * 0.30
+    previous, pending, since = 0, 0, 0
+    peaks = []
     for sample, angle in zip(valid, projected):
         side = -1 if angle <= low_band else 1 if angle >= high_band else 0
         if side != pending:
             pending, since = side, sample.timestamp_ns
         if side and side != previous and sample.timestamp_ns - since >= 40_000_000:
-            reversals += previous != 0
+            peaks.append(angle)
             previous = side
-    if reversals < 5:
+        elif side and side == previous:
+            peaks[-1] = side * max(side * peaks[-1], side * angle)
+    # Two nods finish back at center. Two shakes produce four alternating sides.
+    if len(peaks) < (4 if side_to_side else 5):
         return None
-    return amplitude * (axis if abs(high) >= abs(low) else -axis)
+    smaller_span = min(abs(second - first) for first, second in zip(peaks, peaks[1:]))
+    measured = smaller_span / 2 if side_to_side else smaller_span
+    learned_range = max(7.0 if side_to_side else 6.0, min(amplitude, measured))
+    return learned_range * (axis if abs(high) >= abs(low) else -axis)

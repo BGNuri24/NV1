@@ -237,13 +237,15 @@ class LocalSynthesisTests(unittest.TestCase):
     def test_kokoro_uses_the_selected_preset_and_custom_speed(self):
         from ai.local_synthesis import offline_synthesizer
 
-        self.assertEqual(OFFLINE_VOICES, {"Heart": "kokoro:af_heart", "Michael": "kokoro:am_michael"})
-        for voice in ("af_heart", "am_michael"):
+        self.assertEqual(OFFLINE_VOICES, {
+            "Heart": "kokoro:af_heart", "Michael": "kokoro:am_michael", "Emma": "kokoro:bf_emma",
+        })
+        for voice, language in (("af_heart", "en-us"), ("am_michael", "en-us"), ("bf_emma", "en-gb")):
             with self.subTest(voice=voice), patch("ai.local_synthesis._kokoro_engine") as get_engine:
                 get_engine.return_value.create.return_value = np.full(400, 0.1, dtype=np.float32), 24_000
                 clip = offline_synthesizer(f"kokoro:{voice}", 0.85).synthesize("Water, please.", Event())
                 get_engine.return_value.create.assert_called_once_with(
-                    "Water, please.", voice=voice, speed=0.85, lang="en-us",
+                    "Water, please.", voice=voice, speed=0.85, lang=language,
                 )
                 self.assertEqual(clip.samples.shape, (400, 1))
 
@@ -263,12 +265,12 @@ class LocalSynthesisTests(unittest.TestCase):
 
         requests, decisions, events, stop = Queue(), Queue(), Queue(), Event()
         settings = AudioSettings("mic", "airpods", "speakers")
-        requests.put(("voice_preview", (settings, "kokoro:af_heart", 1.0)))
+        requests.put(("voice_preview", (settings, "kokoro:bf_emma", 1.0)))
         requests.put(("quit", None))
         with patch("ai.local_synthesis.offline_synthesizer") as synthesizer, \
                 patch("interface.dashboard_runtime.AudioSession") as audio:
             worker(requests, decisions, events, stop)
-        synthesizer.assert_called_once_with("kokoro:af_heart", 1.0)
+        synthesizer.assert_called_once_with("kokoro:bf_emma", 1.0)
         session = audio.return_value
         session.play_preview.assert_called_once_with(session.output_routes.return_value,
                                                      synthesizer.return_value.synthesize.return_value, stop)
@@ -857,13 +859,14 @@ class OfflineDashboardTests(unittest.TestCase):
         app.events.put(("finished", "devices"))
         poll()
         app._test_airpods_motion()
-        app.events.put(("motion_step", MotionStep(1, "Learn your nod", "Nod yes several times.",
-                                                total=5, cue="MOVE NOW")))
+        app.events.put(("motion_step", MotionStep(1, "Teach a nod", "Nod yes twice, as you normally would.",
+                                                total=5, cue="NOD TWICE")))
         poll()
         guide = app.motion_guide
         self.assertEqual(guide.step.cget("text"), "Step 1 of 5")
-        self.assertEqual(guide.cue.cget("text"), "MOVE NOW")
-        self.assertIn("Nod yes several times", guide.instruction.cget("text"))
+        self.assertEqual(guide.cue.cget("text"), "NOD TWICE")
+        self.assertIn("Nod yes twice", guide.instruction.cget("text"))
+        self.assertEqual(guide.progress.get(), 0)
         self.assertTrue(app.decisions.empty())
         self.assertEqual(guide.primary.winfo_manager(), "")
 
@@ -874,6 +877,7 @@ class OfflineDashboardTests(unittest.TestCase):
         poll()
         self.assertEqual(guide.step.cget("text"), "Step 5 of 5")
         self.assertEqual(guide.heading.cget("text"), "AirPods gestures ready")
+        self.assertEqual(guide.progress.get(), 1)
         self.assertEqual(guide.primary.cget("text"), "Start listening")
         app.mic.set("Microphone Array")
         app.private.set("Headphones (AirPods Pro)")
@@ -904,13 +908,16 @@ class OfflineDashboardTests(unittest.TestCase):
         requests = context.return_value.Queue.return_value
         self.assertEqual(app.title(), "NV1")
         self.assertEqual(app.mode.get(), BUTTONS_LABEL)
-        menu = next(widget for widget in app.session_settings if isinstance(widget, CTkOptionMenu)
-                    and widget.cget("variable") is app.access["voice"])
-        self.assertEqual(menu.cget("values"), ["Heart", "Michael"])
+        menus = [widget for widget in app.session_settings if isinstance(widget, CTkOptionMenu)
+                 and widget.cget("variable") is app.access["voice"]]
+        self.assertEqual(len(menus), 2)
+        self.assertTrue(all(menu.cget("values") == ["Heart", "Michael", "Emma"] for menu in menus))
         self.assertEqual(app.access["voice"].get(), "Heart")
         self.assertEqual(app.access["speed"].get(), "0.95")
         app._load_offline_voice_preferences(("kokoro:am_michael", 0.9))
         self.assertEqual(app.access["voice"].get(), "Michael")
+        menus[0].set("Emma")
+        self.assertEqual(menus[1].get(), "Emma")
         devices = [Device(1, "Headset (AirPods Pro)", WASAPI, 1, 0, 16000),
                    Device(2, "Headphones (AirPods Pro)", WASAPI, 0, 2, 48000),
                    Device(3, "Speakers (Realtek(R) Audio)", WASAPI, 0, 2, 48000)]
@@ -922,7 +929,8 @@ class OfflineDashboardTests(unittest.TestCase):
         command, options = requests.put.call_args.args[0]
         self.assertEqual(command, "start")
         self.assertTrue(options.offline)
-        self.assertEqual((options.voice, options.voice_speed), ("kokoro:am_michael", 0.9))
+        self.assertEqual((options.voice, options.voice_speed), ("kokoro:bf_emma", 0.9))
+        self.assertTrue(all(menu.cget("state") == "disabled" for menu in menus))
         self.assertIsNotNone(options.motion)
         self.assertIsNone(options.gestures)
         app._apply_view(WorkflowView(message="Delivered."))

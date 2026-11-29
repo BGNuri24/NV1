@@ -163,6 +163,7 @@ class AirPodsGestureTracker(GestureTracker):
     def _discard_movement(self, miss: GestureMiss | None = None) -> None:
         self.phase = Phase.CENTER
         self.miss = miss
+        self.rest.samples.clear()
         self.held_since = None
         self.peak = 0.0
         self.nod_samples: deque[tuple[float, float]] = deque()
@@ -214,6 +215,17 @@ class AirPodsGestureTracker(GestureTracker):
             if self._held(centered, at, 0.14):
                 self.phase = Phase.READY
                 self.held_since = None
+                self.rest.samples.clear()
+            elif abs(pitch) <= 0.70 and abs(yaw) <= 0.72:
+                # Accept a small, steady change in posture after a miss. Its return to the
+                # old center is still below the threshold for a fresh intentional gesture.
+                adjusted = self.rest.update(at, pose)
+                if adjusted is not None:
+                    self.resting_pose = adjusted
+                    self.phase = Phase.READY
+                    self.held_since = None
+            else:
+                self.rest.samples.clear()
             return None
         if self.phase is Phase.READY:
             if max(abs(pitch), abs(yaw)) < 0.60:
@@ -231,7 +243,7 @@ class AirPodsGestureTracker(GestureTracker):
         if abs(cross) > max(0.52, abs(movement) * 0.65):
             self._discard_movement(GestureMiss.MIXED)
             return None
-        if elapsed > (1.25 if self.axis is Gesture.NOD else 2.5):
+        if elapsed > (1.8 if self.axis is Gesture.NOD else 2.5):
             self._discard_movement(GestureMiss.SLOW)
             return None
         self.peak = max(self.peak, movement)
