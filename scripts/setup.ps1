@@ -80,6 +80,9 @@ try {
                 "$voiceRelease/kokoro-v1.0.onnx" 'beb0d1848dee9a49da392cc3df26958d46cfa35d321edf434f52949153f0df3a'
             Install-Model (Join-Path $models 'voices-v1.0.bin') `
                 "$voiceRelease/voices-v1.0.bin" 'bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d'
+            Install-Model (Join-Path $models 'speaker-campplus.onnx') `
+                'https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx' `
+                '98daf9bcf1c8abf3db374fec4c27a5eda7c58705bb3f180d057b085a72a88bb5'
         }
         Install-Model (Join-Path $models 'face_landmarker.task') `
             'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task' `

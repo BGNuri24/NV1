@@ -16,9 +16,10 @@ from ai.transcription import OpenAITranscriber, TranscriptionError
 from audio.devices import Device, list_devices
 from audio.errors import AudioError
 from audio.session import AudioSession, validate_record_seconds
+from audio.speaker import ENROLL_SECONDS, SpeakerEmbedding, SpeakerFilter, enroll_voice
 from audio.vad import EnergyVad, SileroVad
 from config import (
-    VAD_MODEL, AudioSettings, GestureSettings, ListeningSettings, MotionSettings, OfflineSettings,
+    SPEAKER_MODEL, VAD_MODEL, AudioSettings, GestureSettings, ListeningSettings, MotionSettings, OfflineSettings,
     ReconstructionSettings, SynthesisSettings, TranscriptionSettings,
 )
 from core.workflow import CommunicationWorkflow, Confirmation, Decision, State, StemMode
@@ -431,7 +432,8 @@ def _test_airpods_motion(settings: MotionSettings, stop, notify, *, source=None,
                                 instruction = "Check that both AirPods are in your ears and connected."
                         elif tracker.phase is Phase.READY:
                             cue = "MOVE NOW"
-                            instruction = ("Nod yes once." if name == "nod" else "Shake no once, side to side.")
+                            instruction = ("Dip your chin once and bring it back up." if name == "nod"
+                                           else "Shake no once, side to side.")
                         else:
                             cue, instruction = "READING MOTION", "Finish the movement and return to your starting position."
                         if tracker.phase is Phase.CENTER and last_phase in (Phase.FIRST, Phase.OPPOSITE, Phase.RETURN):
@@ -456,7 +458,7 @@ def _test_airpods_motion(settings: MotionSettings, stop, notify, *, source=None,
 
 
 def _session(options: SessionOptions, manual: bool, decisions, events, stop, neutral: Pose | None,
-             *, motion_source=None) -> None:
+             *, motion_source=None, speaker_filter: SpeakerFilter | None = None) -> None:
     def notify(message: str) -> None:
         events.put(("notice", message))
 
@@ -479,7 +481,7 @@ def _session(options: SessionOptions, manual: bool, decisions, events, stop, neu
         if isfinite(value):
             peak, peak_at = value, monotonic()
 
-    audio = AudioSession(options.audio, meter=meter)
+    audio = AudioSession(options.audio, meter=meter, speaker_filter=speaker_filter)
     audio.microphone()
     audio.output_routes()
     personal = Personalization(ProfileStore(), local=options.offline) if options.offline or options.personalize else None
@@ -582,6 +584,8 @@ def worker(requests, decisions, events, stop) -> None:
     motion_bridge = None
     motion_setup_attempted = False
     motion_verified = False
+    speaker_filter = None
+    voice_microphone = None
     while True:
         command, data = requests.get()
         if command == "quit":
@@ -684,8 +688,34 @@ def worker(requests, decisions, events, stop) -> None:
                     _speak_privately(AudioSession(settings), synthesizer, "This is how my voice sounds.", stop)
                     if not stop.is_set():
                         events.put(("notice", "Voice sample finished."))
+            elif command == "voice_enroll":
+                embed = SpeakerEmbedding(SPEAKER_MODEL)
+                vad = SileroVad(VAD_MODEL, ListeningSettings().threshold)
+                if stop.is_set():
+                    continue
+                events.put(("notice", "Speak naturally for eight seconds. Keep other voices quiet."))
+                clip = AudioSession(data).record_until(stop, ENROLL_SECONDS)
+                if not stop.is_set():
+                    try:
+                        reference = enroll_voice(clip, vad, embed)
+                    finally:
+                        del clip
+                    if not stop.is_set():
+                        speaker_filter = SpeakerFilter(reference, embed)
+                        voice_microphone = data.microphone
+                        events.put(("voice_focus", True))
+                    del reference
+                else:
+                    del clip
+            elif command == "voice_clear":
+                speaker_filter = voice_microphone = None
+                events.put(("voice_focus", False))
             elif command in ("start", "manual"):
                 session_options = {}
+                if data.offline and command == "start" and speaker_filter is not None:
+                    if data.audio.microphone != voice_microphone:
+                        raise AudioError("The microphone changed. Learn your voice again or clear voice focus in Accessibility.")
+                    session_options["speaker_filter"] = speaker_filter
                 if data.motion is not None and motion_setup_attempted:
                     try:
                         if not motion_verified or motion_bridge is None:
@@ -700,8 +730,11 @@ def worker(requests, decisions, events, stop) -> None:
                         data = replace(data, motion=None)
                     else:
                         session_options["motion_source"] = motion_bridge.source
-                _session(data, command == "manual", decisions, events, stop, calibrated.get(data.gestures),
-                         **session_options)
+                try:
+                    _session(data, command == "manual", decisions, events, stop, calibrated.get(data.gestures),
+                             **session_options)
+                finally:
+                    session_options.clear()
             elif command == "profile_load":
                 events.put(("profile", ProfileStore().read(detailed=True)))
             elif command == "profile_save":

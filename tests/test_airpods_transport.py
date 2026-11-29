@@ -19,8 +19,8 @@ from vision import airpods_bridge as bridge
 from vision.gestures import Calibration, Gesture, Phase, Pose
 from vision.airpods_motion import MotionSample
 from vision.airpods_pose import (
-    SENSOR_HEADER, OrientationSample, WearerAxes, motion_quaternion, motion_samples, repeated_direction,
-    stable_orientation,
+    SENSOR_HEADER, OrientationSample, WearerAxes, motion_quaternion, motion_samples, nod_direction,
+    shake_direction, stable_orientation,
 )
 
 
@@ -218,11 +218,10 @@ class InAppCalibrationTests(unittest.TestCase):
         source.fail.assert_not_called()
         self.assertEqual(closed, ["initial", address])
 
-    def test_calibration_learns_the_gentler_range_from_consistent_repetitions(self):
+    def test_calibration_learns_from_one_small_nod_and_two_shakes(self):
         stop, events = Event(), Queue()
         neutral = np.array([0., 0., 0., 1.])
-        nod = [amplitude * (1 - cos(2 * pi * index / 36)) / 2
-               for amplitude in (16, 11) for index in range(37)]
+        nod = [7.5 * sin(pi * index / 22) for index in range(23)]
         shake = [amplitude * sin(2 * pi * index / 40)
                  for amplitude in (18, 13) for index in range(41)]
         captures = iter([(0, nod), (1, shake)])
@@ -247,21 +246,43 @@ class InAppCalibrationTests(unittest.TestCase):
                 self.assertIs(calibrated, bridge_class.return_value)
         steps = [step for _, step in events.queue]
         self.assertEqual(list(dict.fromkeys((step.number, step.cue) for step in steps)),
-                         [(0, "HOLD STILL"), (1, "NOD TWICE"), (2, "SHAKE TWICE")])
+                         [(0, "HOLD STILL"), (1, "NOD ONCE"), (2, "SHAKE TWICE")])
         self.assertTrue(all(step.total == 5 for step in steps))
         axes = bridge_class.call_args.args[1]
-        self.assertTrue(6.0 <= axes.pitch_range <= 12.0)
+        self.assertTrue(7.0 <= axes.pitch_range <= 7.5)
         self.assertTrue(7.0 <= axes.yaw_range <= 14.0)
         self.assertTrue(np.allclose(axes.neutral, neutral))
+        source = CalibratedMotionBridge(1234, axes, MotionSettings(), Queue()).source
+        bottom = len(nod) // 2
+        held_glance = nod[:bottom] + [nod[bottom]] * 32 + nod[bottom:]
+        for angles, expected in ((nod, [Gesture.NOD]), (held_glance, [])):
+            tracker = source.gesture_tracker(1.0, verifying=True)
+            trace = [0.0] * 22 + angles + [0.0] * 16
+            detected = [gesture for tick, angle in enumerate(trace)
+                        if (gesture := tracker.update(tick * 0.02, Pose(angle, 0, 0))) is not None]
+            self.assertEqual(detected, expected)
 
-    def test_a_single_movement_and_repetitions_split_by_a_gap_do_not_teach_an_axis(self):
+    def test_a_nod_needs_a_return_and_continuous_tracking(self):
+        neutral = Rotation.identity()
+        samples = [
+            OrientationSample(index * 20_000_000,
+                              Rotation.from_euler("x", 7.5 * sin(pi * index / 30), degrees=True).as_quat())
+            for index in range(31)
+        ]
+        gap = samples[:15] + [replace(sample, timestamp_ns=sample.timestamp_ns + 500_000_000)
+                              for sample in samples[15:]]
+        for trace in (samples[:15], gap):
+            self.assertIsNone(nod_direction(neutral.as_quat(), trace))
+        self.assertIsNotNone(nod_direction(neutral.as_quat(), samples))
+
+    def test_a_single_shake_and_repetitions_split_by_a_gap_do_not_teach_an_axis(self):
         neutral = np.array([0., 0., 0., 1.])
         cycle = [radians(12 * sin(2 * pi * index / 40)) / 2 for index in range(41)]
         samples = [OrientationSample(index * 20_000_000, np.array([sin(angle), 0., 0., cos(angle)]))
                    for index, angle in enumerate(cycle)]
         with_gap = samples + [replace(sample, timestamp_ns=sample.timestamp_ns + 1_500_000_000) for sample in samples]
-        self.assertIsNone(repeated_direction(neutral, samples, side_to_side=True))
-        self.assertIsNone(repeated_direction(neutral, with_gap, side_to_side=True))
+        self.assertIsNone(shake_direction(neutral, samples))
+        self.assertIsNone(shake_direction(neutral, with_gap))
 
     def test_gesture_instruction_tracks_current_direction(self):
         nod = _gesture_step(Decision.CONFIRM, Phase.OPPOSITE, Gesture.NOD, 1)

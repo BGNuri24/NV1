@@ -12,6 +12,7 @@ from vision.gestures import MAX_GAP, Pose
 SENSOR_HEADER = bytes.fromhex("04 00 04 00 17 00 00 00 10 00")
 _MOTION_PAYLOAD_TAG = bytes.fromhex("3a 3e 08 10 1a 3a")
 _RECORD_SIZE = 64
+_MIN_NOD_RANGE = 6.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,8 +105,8 @@ class WearerAxes:
     @classmethod
     def from_directions(cls, neutral: np.ndarray, pitch: np.ndarray, yaw: np.ndarray):
         pitch_size = float(np.linalg.norm(pitch))
-        if not 6.0 <= pitch_size <= 65.0:
-            raise ValueError("Try two comfortable nods with a slightly clearer chin dip.")
+        if not _MIN_NOD_RANGE <= pitch_size <= 65.0:
+            raise ValueError("Try one comfortable nod with a slightly clearer chin dip.")
         pitch = pitch / pitch_size
         yaw_size = float(np.linalg.norm(yaw))
         if yaw_size < 7.0:
@@ -125,15 +126,41 @@ class WearerAxes:
         return Pose(float(pitch), float(yaw), float(roll))
 
 
-def repeated_direction(
-    neutral: np.ndarray, samples: list[OrientationSample], *, side_to_side: bool, explain: bool = False,
-) -> np.ndarray | None:
-    """Estimate the axis and typical range from several continuous, intentional excursions."""
+def _continuous_samples(samples: list[OrientationSample]) -> list[OrientationSample]:
     valid = [sample for sample in samples if sample.quaternion is not None]
     for index in range(len(valid) - 1, 0, -1):
         if valid[index].timestamp_ns - valid[index - 1].timestamp_ns > MAX_GAP * 1e9:
-            valid = valid[index:]
-            break
+            return valid[index:]
+    return valid
+
+
+def nod_direction(neutral: np.ndarray, samples: list[OrientationSample]) -> np.ndarray | None:
+    """Learn the pitch direction from one dip that starts and ends near the saved rest."""
+    valid = _continuous_samples(samples)
+    if len(valid) < 9:
+        return None
+    vectors = np.array([_rotation(neutral, sample.quaternion) for sample in valid])
+    at_rest = np.linalg.norm(vectors, axis=1) <= 3.0
+    if not at_rest[-1]:
+        return None
+    departures = np.flatnonzero(at_rest[:-1] & ~at_rest[1:]) + 1
+    for start in reversed(departures):
+        end = start + int(np.argmax(at_rest[start:]))
+        if end - start < 5 or valid[end].timestamp_ns - valid[start].timestamp_ns < 120_000_000:
+            continue
+        excursion = vectors[start:end]
+        peak = int(np.argmax(np.linalg.norm(excursion, axis=1)))
+        direction = excursion[max(0, peak - 1):peak + 2].mean(axis=0)
+        if _MIN_NOD_RANGE <= np.linalg.norm(direction) <= 65:
+            return direction
+    return None
+
+
+def shake_direction(
+    neutral: np.ndarray, samples: list[OrientationSample], *, explain: bool = False,
+) -> np.ndarray | None:
+    """Estimate the axis and typical range from two side-to-side shakes."""
+    valid = _continuous_samples(samples)
     if len(valid) < 25 or valid[-1].timestamp_ns - valid[0].timestamp_ns < 750_000_000:
         return None
     vectors = np.array([_rotation(neutral, sample.quaternion) for sample in valid])
@@ -147,8 +174,8 @@ def repeated_direction(
     projected = vectors @ axis
     low, high = np.percentile(projected, (8, 92))
     span = high - low
-    amplitude = span / 2 if side_to_side else span
-    if amplitude < (7.0 if side_to_side else 6.0):
+    amplitude = span / 2
+    if amplitude < 7.0:
         if explain:
             raise ValueError("Move a little farther if comfortable, and keep repeating.")
         return None
@@ -169,10 +196,8 @@ def repeated_direction(
             previous = side
         elif side and side == previous:
             peaks[-1] = side * max(side * peaks[-1], side * angle)
-    # Two nods finish back at center. Two shakes produce four alternating sides.
-    if len(peaks) < (4 if side_to_side else 5):
+    if len(peaks) < 4:
         return None
     smaller_span = min(abs(second - first) for first, second in zip(peaks, peaks[1:]))
-    measured = smaller_span / 2 if side_to_side else smaller_span
-    learned_range = max(7.0 if side_to_side else 6.0, min(amplitude, measured))
+    learned_range = max(7.0, min(amplitude, smaller_span / 2))
     return learned_range * (axis if abs(high) >= abs(low) else -axis)

@@ -29,9 +29,9 @@ try {
         $checkImports = 'import tkinter; tkinter.Tcl(); import interface.dashboard'
         $models = @()
         if ($Offline) {
-            $checkImports += '; import onnxruntime, faster_whisper, llama_cpp, comtypes, kokoro_onnx, winrt.windows.media.interop'
+            $checkImports += '; import onnxruntime, faster_whisper, llama_cpp, comtypes, kokoro_onnx, sherpa_onnx, winrt.windows.media.interop'
             $models = @('.tools\silero_vad.onnx', '.tools\whisper-small.en\model.bin', '.tools\qwen2.5-1.5b-instruct-q4_k_m.gguf',
-                        '.tools\voices-v1.0.bin')
+                        '.tools\voices-v1.0.bin', '.tools\speaker-campplus.onnx')
             if (!(Test-Path -LiteralPath '.tools\kokoro-v1.0.int8.onnx' -PathType Leaf)) {
                 $models += '.tools\kokoro-v1.0.onnx'
             }

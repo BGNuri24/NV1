@@ -10,6 +10,7 @@ huggingface-hub==2.4.0
 llama-cpp-python==0.3.36
 comtypes==1.5.0
 kokoro-onnx==0.6.1
+sherpa-onnx==1.12.36
 winrt-Windows.Foundation==3.2.1; sys_platform == "win32"
 winrt-Windows.Media==3.2.1; sys_platform == "win32"
 winrt-Windows.Media.Interop==3.2.1; sys_platform == "win32"

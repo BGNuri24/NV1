@@ -937,6 +937,23 @@ class Dashboard(ctk.CTk):
                 self.voice_status = StringVar(value="Stop listening to change or preview a voice.")
                 label(settings, textvariable=self.voice_status, size=12, color=MUTED,
                       wraplength=360).pack(fill="x", padx=16, pady=(3, 8))
+        if self.offline:
+            focus = section(right, "Focus on my voice")
+            focus.pack(fill="x", pady=(17, 0))
+            label(focus, "Learn your voice to reduce background speech during automatic listening. "
+                  "Your voice match stays in memory until you clear it or close NV1.",
+                  size=13, color=MUTED, wraplength=360).pack(fill="x", padx=16, pady=(4, 9))
+            actions = ctk.CTkFrame(focus, fg_color="transparent")
+            actions.pack(fill="x", padx=16)
+            learn = button(actions, "Learn my voice", self._learn_my_voice, width=145)
+            learn.pack(side="left", padx=(0, 7))
+            clear = button(actions, "Clear voice match", lambda: self._request("voice_clear"), width=145)
+            clear.pack(side="left")
+            self.audio_controls.extend((learn, clear))
+            self.voice_focus_status = StringVar(value="Voice focus is off.")
+            label(focus, textvariable=self.voice_focus_status, size=12, color=MUTED, wraplength=360).pack(
+                fill="x", padx=16, pady=(7, 12),
+            )
         self.access["shortcut"].trace_add("write", self._shortcut_changed)
         if not self.offline:
             label(controls, "Set the camera to Off in Devices to use manual confirmation exclusively.",
@@ -993,7 +1010,8 @@ class Dashboard(ctk.CTk):
         set_enabled(self.start_button, idle, primary=True)
         set_enabled(self.manual_button, idle)
         set_enabled(self.stop_button, active)
-        cancellable = self.busy in ("calibrate", "cameras", "mic_test", "stem_test", "voice_preview", "motion_setup")
+        cancellable = self.busy in ("calibrate", "cameras", "mic_test", "stem_test", "voice_preview", "motion_setup",
+                                    "voice_enroll")
         set_enabled(self.cancel_device, cancellable)
         for control in self.session_settings:
             control.configure(state="disabled" if active else "normal")
@@ -1082,6 +1100,16 @@ class Dashboard(ctk.CTk):
             return
         self.voice_status.set("Preparing private voice sample…")
         self._request("voice_preview", (settings, self._selected_voice(), speed))
+
+    def _learn_my_voice(self):
+        if self.busy or self.closing:
+            return
+        settings = self._selected_audio()
+        if settings.microphone is None:
+            self.voice_focus_status.set("Select the microphone you want to use in Devices.")
+            return
+        self.voice_focus_status.set("Preparing the microphone. Press Esc to cancel.")
+        self._request("voice_enroll", settings)
 
     def _maybe_auto_start(self):
         """Start listening once, without a click, as soon as offline mode has all three routes."""
@@ -1512,11 +1540,14 @@ class Dashboard(ctk.CTk):
                     self.decide_with.set(AIRPODS_MOTION)
             elif name == "motion_status":
                 self.motion_status.set(value)
+            elif name == "voice_focus":
+                self.voice_focus_status.set("Voice focus is on for Start listening." if value else "Voice focus is off.")
             elif name == "motion_step":
                 if self.motion_guide is not None and not self.stop_event.is_set():
                     self.motion_guide.show(value)
             elif name in ("notice", "error"):
                 status = {"voice_preview": getattr(self, "voice_status", self.notice),
+                          "voice_enroll": getattr(self, "voice_focus_status", self.notice),
                           "motion_setup": getattr(self, "motion_status", self.notice)}.get(self.busy, self.notice)
                 status.set(value)
             elif name == "finished":
@@ -1538,6 +1569,8 @@ class Dashboard(ctk.CTk):
                 self._sync_buttons()
                 if value == "voice_preview" and self.stop_event.is_set():
                     self.voice_status.set("Voice sample cancelled.")
+                if value == "voice_enroll" and self.stop_event.is_set():
+                    self.voice_focus_status.set("Voice enrollment cancelled.")
                 if value in ("start", "manual"):
                     self._close_stem_controls()
                     if self.stop_event.is_set():
@@ -1572,10 +1605,13 @@ class Dashboard(ctk.CTk):
         if self.busy == "stem_test":
             self._finish_stem_test("AirPods button test cancelled.")
             return
-        if not self.demo and self.busy in ("calibrate", "cameras", "mic_test", "voice_preview", "motion_setup"):
+        if not self.demo and self.busy in ("calibrate", "cameras", "mic_test", "voice_preview", "motion_setup",
+                                          "voice_enroll"):
             self.stop_event.set()
             if self.busy == "voice_preview":
                 self.voice_status.set("Cancelling the voice sample…")
+            elif self.busy == "voice_enroll":
+                self.voice_focus_status.set("Cancelling voice enrollment…")
             elif self.busy == "motion_setup":
                 self.motion_status.set("Cancelling the motion test…")
                 if self.motion_guide is not None:
