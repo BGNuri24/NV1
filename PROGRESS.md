@@ -615,3 +615,16 @@ Real localhost UDP packets drove nod → confirm and shake → reject, ignored m
 - Removed the wearer-switch changes. Use **Devices → Calibrate AirPods** when the AirPods change wearers.
 - AirPods calibration guides the wearer to choose a comfortable resting position. The screen is only a reference for reading instructions. The glance, nod, and shake checks arm near that chosen position so a held turn after teaching cannot become the starting pose.
 - All 230 Windows tests passed, including a synthetic test of a wearer facing sideways and slightly down during setup. The updated NV1 application reopened and responded. Live calibration and confirmation with the wearer and AirPods remain pending.
+
+### Teach the nod with one movement
+
+- The AirPods guide learns pitch from one chin dip and return to the wearer’s starting position. The sample must include both ends of the nod and continuous tracking.
+- The separate nod verification and held-glance check still use the live gesture detector. A synthetic 7.5° nod passed teaching and verification, and a held glance generated no decision. Live verification with the AirPods remains pending.
+- All 53 targeted tests passed, including the Windows calibration guide and preview decision tests. The updated offline dashboard reopened and responded.
+
+### Local voice focus
+
+- **Accessibility → Focus on my voice** records an eight-second enrollment clip from the selected microphone. NV1 discards the clip after creating a voice match stored in memory. **Clear voice match** removes it, and a different microphone requires a new sample or clearing the match.
+- Automatic listening uses the selected speech detector and the local CAMPPlus model to check up to 640 ms at a time. Unmatched windows become silence before segmentation and transcription. The manual recorder uses the selected microphone directly. [Model asset and checksum](https://github.com/k2-fsa/sherpa-onnx/releases/expanded_assets/speaker-recongition-models)
+- In a test with synthetic speech in memory and a 1.2 s silence setting, capture ended 1.34 s after the enrolled voice stopped while a second voice continued. Ordinary listening stayed open through the remaining test audio. Median speaker inference took 13 ms per checked window on this PC.
+- All 235 Windows tests and the offline launch dependency check passed. The updated app reopened and responded. Live AirPods verification and performance on overlapping voices, weak speech and very short words remain pending.

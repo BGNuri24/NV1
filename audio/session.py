@@ -14,6 +14,7 @@ from numpy.typing import NDArray
 
 from audio.devices import Device, StreamFormat, negotiate_format, resolve_device
 from audio.errors import AudioCancelled, AudioDeviceError, AudioStreamError
+from audio.speaker import SpeakerFilter
 from audio.vad import FRAME_SECONDS, PauseCallback, Utterance, VoiceDetector
 from audio.wav import AudioClip
 from config import MAX_RECORD_SECONDS, AudioSettings, ListeningSettings
@@ -189,6 +190,7 @@ def _capture_speech(
     stop: Event, on_speech: Callable[[], None], meter: Callable[[float], None] | None = None,
     on_pause: PauseCallback | None = None,
     on_voiced: Callable[[], None] | None = None,
+    *, speaker_filter: SpeakerFilter | None = None,
 ) -> AudioClip:
     rate = stream_format.sample_rate
     block_size = round(rate * FRAME_SECONDS)
@@ -244,11 +246,18 @@ def _capture_speech(
                 speech = detector.is_speech(mono, rate, recording=was_recording)
                 if stop.is_set():
                     break
-                clip = utterance.push(mono, speech, on_pause)
-                if not was_recording and utterance.recording:
-                    on_speech()
-                if speech and utterance.recording and on_voiced is not None:
-                    on_voiced()
+                frames = speaker_filter.push(mono, speech, rate) if speaker_filter else [(mono, speech)]
+                for samples, matched_speech in frames:
+                    if stop.is_set():
+                        break
+                    clip = utterance.push(samples, matched_speech, on_pause)
+                    if not was_recording and utterance.recording:
+                        on_speech()
+                        was_recording = True
+                    if matched_speech and utterance.recording and on_voiced is not None:
+                        on_voiced()
+                    if clip is not None:
+                        break
                 if clip is not None:
                     if finished.is_set():
                         failure = failure or "the microphone stopped unexpectedly"
@@ -271,9 +280,11 @@ class PlaybackRoutes:
 
 
 class AudioSession:
-    def __init__(self, settings: AudioSettings, *, meter: Callable[[float], None] | None = None) -> None:
+    def __init__(self, settings: AudioSettings, *, meter: Callable[[float], None] | None = None,
+                 speaker_filter: SpeakerFilter | None = None) -> None:
         self.settings = settings
         self._meter = meter
+        self._speaker_filter = speaker_filter
 
     def microphone(self) -> Device:
         return resolve_device(self.settings.microphone, "input", "microphone")
@@ -326,8 +337,11 @@ class AudioSession:
             try:
                 clip = _capture_speech(
                     device, stream_format, detector, settings, stop, on_speech, self._meter, on_pause, on_voiced,
+                    speaker_filter=self._speaker_filter,
                 )
             finally:
+                if self._speaker_filter is not None:
+                    self._speaker_filter.reset()
                 # Allow the Bluetooth profile change after the input has closed.
                 stop.wait(self.settings.settle_seconds)
         if stop.is_set():

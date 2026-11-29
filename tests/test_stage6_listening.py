@@ -15,6 +15,7 @@ from ai.transcription import Transcript
 from audio.devices import WASAPI, Device, StreamFormat
 from audio.errors import AudioCancelled, AudioStreamError
 from audio.session import AudioSession
+from audio.speaker import WINDOW_BLOCKS, SpeakerFilter, enroll_voice
 from audio.vad import MODEL_FRAME, MODEL_RATE, EnergyVad, Utterance
 from audio.wav import AudioClip
 from config import AudioSettings, ListeningSettings
@@ -154,6 +155,47 @@ class CaptureTests(unittest.TestCase):
         self.detector.is_speech.assert_not_called()
         stream.return_value.abort.assert_called_once()
         stream.return_value.close.assert_called_once()
+
+    def test_background_speech_does_not_start_or_extend_a_focused_capture(self):
+        background = np.full_like(VOICE, 0.04)
+        audio_blocks = iter([background] * WINDOW_BLOCKS + [VOICE] * WINDOW_BLOCKS + [background] * WINDOW_BLOCKS)
+        reference = np.array([1.0, 0.0], dtype=np.float32)
+        embed = Mock(side_effect=lambda samples, rate: reference if samples.mean() < 0.02 else reference[::-1])
+        focus = SpeakerFilter(reference, embed)
+        audio = AudioSession(self.audio.settings, speaker_filter=focus)
+        onset, heard = Mock(), Mock()
+        with patch.object(audio, "microphone", return_value=self.mic), patch(
+            "audio.session.negotiate_format", return_value=StreamFormat(MODEL_RATE, 1),
+        ), patch("audio.session.sd.InputStream") as stream:
+            def send_block():
+                block = next(audio_blocks, None)
+                if block is not None:
+                    stream.call_args.kwargs["callback"](
+                        block[:, None], MODEL_FRAME, None, Mock(input_overflow=False),
+                    )
+
+            def classify(samples, rate, *, recording):
+                send_block()
+                return True  # Both speakers register as speech in the ordinary detector.
+
+            stream.return_value.start.side_effect = send_block
+            self.detector.is_speech.side_effect = classify
+            clip = audio.listen_for_speech(Event(), self.detector, self.settings, onset, on_voiced=heard)
+        onset.assert_called_once()
+        self.assertEqual(heard.call_count, WINDOW_BLOCKS - 4)
+        self.assertEqual(embed.call_count, 3)
+        self.assertFalse(focus.pending)
+        self.assertFalse(np.any(clip.samples > VOICE[0]))
+        self.assertEqual(np.count_nonzero(clip.samples), WINDOW_BLOCKS * MODEL_FRAME)
+        stream.return_value.close.assert_called_once()
+
+    def test_enrolling_in_silence_leaves_no_reference(self):
+        clip = AudioClip(np.tile(QUIET, 100)[:, None], MODEL_RATE)
+        self.detector.is_speech.return_value = False
+        embed = Mock()
+        with self.assertRaisesRegex(AudioStreamError, "Too little speech"):
+            enroll_voice(clip, self.detector, embed)
+        embed.assert_not_called()
 
     def test_overflow_reports_device_failure_without_emitting_a_clip(self):
         stop = Event()

@@ -7,7 +7,7 @@ from time import monotonic
 
 from vision.airpods_bridge import motion_pipe, read_frames, read_pose, stream_motion
 from vision.airpods_motion import CalibratedAirPodsMotion
-from vision.airpods_pose import WearerAxes, motion_samples, repeated_direction
+from vision.airpods_pose import WearerAxes, motion_samples, nod_direction, shake_direction
 
 CALIBRATION_STEPS = 5
 
@@ -25,8 +25,8 @@ class MotionStep:
     total: int = 2
     cue: str = ""
 
-_NOD = MotionStep(1, "Teach a nod", "Nod yes twice, as you normally would.",
-                  "Dip your chin and bring it back up each time.", CALIBRATION_STEPS, "NOD TWICE")
+_NOD = MotionStep(1, "Teach a nod", "Dip your chin once, then return to your starting position.",
+                  "Use the same small, smooth nod you’d give to say yes.", CALIBRATION_STEPS, "NOD ONCE")
 _SHAKE = MotionStep(2, "Teach a shake", "Shake no twice, side to side.",
                     "Keep your chin level. Either side can go first.", CALIBRATION_STEPS, "SHAKE TWICE")
 
@@ -71,8 +71,10 @@ def _demonstrate(pipe, stop, events, step, check):
                 continue
             if learned is not None:
                 return learned
-        detail = hint or ("Try two more smooth movements, with a brief pause between them."
-                          if monotonic() - started >= 5 else step.detail)
+        detail = hint or step.detail
+        if not hint and monotonic() - started >= 5:
+            detail = ("Start at rest, dip a little farther if comfortable, then bring your chin back up."
+                      if step is _NOD else "Try two more smooth movements, with a brief pause between them.")
         update = replace(step, detail=detail)
         if update != shown:
             events.put(("motion_step", update))
@@ -167,11 +169,10 @@ def guided_motion(settings, address, stop, events):
         if neutral is None:
             raise RuntimeError(error)
 
-        pitch = _demonstrate(pipe, stop, events, _NOD,
-                             lambda samples: repeated_direction(neutral, samples, side_to_side=False, explain=True))
+        pitch = _demonstrate(pipe, stop, events, _NOD, lambda samples: nod_direction(neutral, samples))
 
         def estimate_shake(samples):
-            yaw = repeated_direction(neutral, samples, side_to_side=True, explain=True)
+            yaw = shake_direction(neutral, samples, explain=True)
             if yaw is not None:
                 WearerAxes.from_directions(neutral, pitch, yaw)
             return yaw

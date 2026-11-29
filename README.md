@@ -71,6 +71,12 @@ Stop listening to switch voices with **Voice** on Communication or **Speech voic
 
 Offline speech detection uses Silero by default. Whisper transcribes during pauses, Qwen proposes sentences, and Kokoro reads the previews. In standard offline mode, the first full option can play while the other options finish.
 
+### Reduce background speech
+
+Stop listening and open **Accessibility → Focus on my voice → Learn my voice**. Use the microphone you plan to speak into. When prompted, speak naturally for eight seconds with other voices quiet. Then select **Start listening** in Communication. NV1 checks short speech windows against the learned voice so nearby speech is less likely to start a turn or keep it open. When two people talk at once, the microphone still captures a mixture. Very short or quiet words can be missed while voice focus is on.
+
+Use **Clear voice match** to return to ordinary automatic listening. The match stays in local memory for the current app session, and NV1 discards the enrollment recording after processing. **Record once** uses ordinary microphone capture. If your installation is missing the local speaker model, rerun offline setup.
+
 ## Choose hands-free
 
 | Control | Confirm | Reject |
@@ -78,7 +84,7 @@ Offline speech detection uses Silero by default. Whisper transcribes during paus
 | **AirPods nod / shake** | Nod once after the preview when the app says **Ready** | Shake your head once |
 | **AirPods sequential review** | Squeeze the stem twice, about one second apart | Squeeze once |
 
-**AirPods head motion.** This offline mode uses WPods Service on Windows to read AirPods Pro 3 motion. Install and start the service if it is missing. Wear both earbuds, stop listening, and open **Devices → Calibrate AirPods**. Hold your head still in a comfortable position facing any direction. Teach NV1 with two natural nods and two natural shakes when prompted. Return to your starting position between the glance-down, nod, and shake checks. Start listening after the guide passes. If someone else wears the AirPods, have them run **Calibrate AirPods**. Run **Test gestures** after changing sensitivity. [WPods setup and hardware notes](PROGRESS.md#wpods-hardware-test-setup)
+**AirPods head motion.** This offline mode uses WPods Service on Windows to read AirPods Pro 3 motion. Install and start the service if it is missing. Wear both earbuds, stop listening, and open **Devices → Calibrate AirPods**. Hold your head still in a comfortable position facing any direction. To teach the nod, dip your chin once and return to your starting position. Teach two natural shakes when prompted. Return to your starting position between the glance-down, nod, and shake checks. Start listening after the guide passes. If someone else wears the AirPods, have them run **Calibrate AirPods**. Run **Test gestures** after changing sensitivity. [WPods setup and hardware notes](PROGRESS.md#wpods-hardware-test-setup)
 
 **Stem review.** In **Devices → Decide with**, select **AirPods sequential review** and run **Test AirPods buttons**. Windows must deliver the media command to NV1. Close another media app if it receives the squeeze. To launch directly into the stem test with the microphone off, run the following command. [Apple stem controls](https://support.apple.com/guide/airpods/use-controls-and-gestures-with-your-airpods-devb2c431317/web)
 

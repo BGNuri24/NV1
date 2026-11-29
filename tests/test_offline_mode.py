@@ -6,7 +6,7 @@ import socket
 import struct
 import unittest
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import pi, sin
 from pathlib import Path
 from queue import Empty, Queue
@@ -25,6 +25,7 @@ from ai.reconstruction import ReconstructionConfigError, ReconstructionInput, Re
 from ai.synthesis import SynthesisError
 from ai.transcription import Transcript, TranscriptionConfigError
 from audio.errors import AudioCancelled, AudioStreamError
+from audio.speaker import ENROLL_SECONDS
 from audio.wav import AudioClip
 from config import OFFLINE_VOICES, AudioSettings, ListeningSettings, MotionSettings, OfflineSettings
 from core.workflow import Decision, State, StemMode, WorkflowView
@@ -851,8 +852,73 @@ class OfflineSessionTests(unittest.TestCase):
             self.assertEqual(_providers(options), ("asr", "llm", "tts"))
 
 
+class VoiceFocusWorkerTests(unittest.TestCase):
+    def test_enrollment_applies_to_automatic_capture_until_cleared(self):
+        from interface.dashboard_runtime import worker
+
+        requests, decisions, events, stop = Queue(), Queue(), Queue(), Event()
+        microphone = AudioSettings("AirPods mic", "AirPods", "Speakers")
+        options = SessionOptions(
+            microphone, ListeningSettings(), None, 20, 5, "Silero", None, None, None,
+            (False, False, False), False, offline=True,
+        )
+        switched = replace(options, audio=replace(microphone, microphone="PC microphone"))
+        for request in (("voice_enroll", microphone), ("start", options), ("start", switched),
+                        ("manual", switched), ("voice_clear", None), ("start", switched), ("quit", None)):
+            requests.put(request)
+        with patch("interface.dashboard_runtime.SpeakerEmbedding"), patch("interface.dashboard_runtime.SileroVad"), \
+                patch("interface.dashboard_runtime.AudioSession") as audio, \
+                patch("interface.dashboard_runtime.enroll_voice", return_value=np.ones(2, dtype=np.float32)), \
+                patch("interface.dashboard_runtime._session") as session:
+            worker(requests, decisions, events, stop)
+        audio.assert_called_once_with(microphone)
+        audio.return_value.record_until.assert_called_once_with(stop, ENROLL_SECONDS)
+        focused, manual, cleared = session.call_args_list
+        self.assertIn("speaker_filter", focused.kwargs)
+        self.assertTrue(manual.args[1])
+        self.assertNotIn("speaker_filter", manual.kwargs)
+        self.assertNotIn("speaker_filter", cleared.kwargs)
+        self.assertTrue(any(name == "error" and "microphone changed" in message for name, message in events.queue))
+        self.assertEqual([value for name, value in events.queue if name == "voice_focus"], [True, False])
+
+
 @unittest.skipUnless(importlib.util.find_spec("customtkinter"), "dashboard extra is unavailable")
 class OfflineDashboardTests(unittest.TestCase):
+    def test_voice_focus_enrolls_using_selected_microphone(self):
+        from tkinter import TclError
+
+        from interface.dashboard import Dashboard
+
+        with patch("interface.dashboard.mp.get_context") as context:
+            context.return_value.Queue.side_effect = Queue
+            context.return_value.Event.side_effect = Event
+            try:
+                app = Dashboard(offline=True, airpods_stem=True)
+            except TclError as exc:
+                self.skipTest(f"Tk display unavailable: {exc}")
+
+        def cleanup():
+            app.after_cancel(app.poll_handle)
+            app.destroy()
+
+        def poll():
+            app.after_cancel(app.poll_handle)
+            app._poll()
+
+        self.addCleanup(cleanup)
+        app.requests.get_nowait()
+        app.events.put(("finished", "devices"))
+        poll()
+        app.mic.set("AirPods mic")
+        app._learn_my_voice()
+        command, settings = app.requests.get_nowait()
+        self.assertEqual(command, "voice_enroll")
+        self.assertEqual(settings.microphone, "AirPods mic")
+        app.events.put(("voice_focus", True))
+        app.events.put(("finished", "voice_enroll"))
+        poll()
+        self.assertIn("on for Start listening", app.voice_focus_status.get())
+
     def test_calibration_window_guides_demo_without_capture_clicks(self):
         from tkinter import TclError
 
@@ -881,13 +947,14 @@ class OfflineDashboardTests(unittest.TestCase):
         app.events.put(("finished", "devices"))
         poll()
         app._test_airpods_motion()
-        app.events.put(("motion_step", MotionStep(1, "Teach a nod", "Nod yes twice, as you normally would.",
-                                                total=5, cue="NOD TWICE")))
+        app.events.put(("motion_step", MotionStep(1, "Teach a nod",
+                                                "Dip your chin once, then return to your starting position.",
+                                                total=5, cue="NOD ONCE")))
         poll()
         guide = app.motion_guide
         self.assertEqual(guide.step.cget("text"), "Step 1 of 5")
-        self.assertEqual(guide.cue.cget("text"), "NOD TWICE")
-        self.assertIn("Nod yes twice", guide.instruction.cget("text"))
+        self.assertEqual(guide.cue.cget("text"), "NOD ONCE")
+        self.assertIn("Dip your chin once", guide.instruction.cget("text"))
         self.assertEqual(guide.progress.get(), 0)
         self.assertTrue(app.decisions.empty())
         self.assertEqual(guide.primary.winfo_manager(), "")
