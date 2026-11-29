@@ -8,6 +8,8 @@ The speakers stay locked until you confirm the exact sentence you heard. A rejec
 
 [Quick start](#quick-start) · [AirPods setup](#set-up-airpods-and-speakers) · [Hands-free controls](#choose-hands-free) · [Troubleshooting](#troubleshooting)
 
+**Learn more:** [Presentation video](docs/video/nv1-presentation.mp4) · [How NV1 works (diagrams)](https://claude.ai/artifact/13PkHRbCvhdPDqYwngWhNU) · [Why it matters (research brief)](https://claude.ai/artifact/WJpy5q5qEu2SfrFt62i5Vu)
+
 ## Quick start
 
 Use a Windows PC and **64-bit Python 3.11 with Tcl/Tk and pip**. Open PowerShell in the project folder that contains `main.py`. Pair your AirPods Pro 3 and have the computer speakers available for live speech. A built-in or USB microphone can also be used.
