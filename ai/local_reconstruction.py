@@ -6,6 +6,8 @@ parses the list and applies the same literal-detail safeguard as the cloud adapt
 """
 
 import re
+from collections.abc import Iterator
+from threading import Event, Lock
 from uuid import uuid4
 
 from ai.reconstruction import (
@@ -113,6 +115,7 @@ class LocalLlamaReconstructor:
     def __init__(self, settings: OfflineSettings, llm=None) -> None:
         self.settings = settings
         self._llm = llm
+        self._lock = Lock()
         if llm is None and not settings.llm_model.is_file():
             raise ReconstructionConfigError(f"The local reconstruction model is missing. {SETUP_HINT}")
 
@@ -129,26 +132,87 @@ class LocalLlamaReconstructor:
 
     def warm_up(self) -> None:
         """Process the fixed instructions once so the first real turn is faster."""
-        self.reconstruct(ReconstructionInput(original_transcript="hello", language="en"))
+        with self._lock:
+            self._load().create_chat_completion(
+                messages=self._messages(ReconstructionInput(original_transcript="Hello.", language="en")),
+                temperature=0.0, max_tokens=1,
+            )
+
+    @staticmethod
+    def _messages(utterance: ReconstructionInput) -> list[dict[str, str]]:
+        return [
+            {"role": "system", "content": LOCAL_INSTRUCTIONS}, *_EXAMPLE,
+            {"role": "user", "content": _prompt(utterance)},
+        ]
 
     def reconstruct(self, utterance: ReconstructionInput) -> ReconstructionResult:
         original = utterance.original_transcript
         if not original.strip():
             return _ask_to_repeat(original)
-        llm = self._load()
         try:
-            response = llm.create_chat_completion(
-                messages=[
-                    {"role": "system", "content": LOCAL_INSTRUCTIONS}, *_EXAMPLE,
-                    {"role": "user", "content": _prompt(utterance)},
-                ],
-                temperature=0.3, max_tokens=160,
-            )
+            with self._lock:
+                response = self._load().create_chat_completion(
+                    messages=self._messages(utterance), temperature=0.3, max_tokens=160,
+                )
             reply = response["choices"][0]["message"]["content"] or ""
+        except ReconstructionConfigError:
+            raise
         except (KeyError, IndexError, TypeError):
             reply = ""
         except Exception as exc:
             raise ReconstructionError("Local reconstruction failed.") from exc
+        return self._interpret(utterance, reply)
+
+    def stream_options(self, utterance: ReconstructionInput, stop: Event) -> Iterator[ReconstructionResult]:
+        """Yield ranked snapshots only at complete line boundaries or normal model completion."""
+        if not utterance.original_transcript.strip():
+            yield _ask_to_repeat(utterance.original_transcript)
+            return
+        try:
+            with self._lock:
+                if stop.is_set():
+                    return
+                reply = ""
+                boundary = 0
+                published = 0
+                preferred = self._interpret(utterance, "")
+                if preferred.suggestions:
+                    published = len(preferred.suggestions)
+                    yield preferred
+                if stop.is_set():
+                    return
+                chunks = self._load().create_chat_completion(
+                    messages=self._messages(utterance), temperature=0.3, max_tokens=160, stream=True,
+                )
+                finish_reason = None
+                try:
+                    for chunk in chunks:
+                        if stop.is_set():
+                            return
+                        choice = chunk["choices"][0]
+                        finish_reason = choice.get("finish_reason") or finish_reason
+                        reply += choice["delta"].get("content") or ""
+                        complete = reply.rfind("\n") + 1
+                        if complete <= boundary:
+                            continue
+                        boundary = complete
+                        result = self._interpret(utterance, reply[:boundary])
+                        if len(result.suggestions) > published:
+                            published = len(result.suggestions)
+                            yield result
+                            if published == MAX_SUGGESTIONS:
+                                return
+                    if not stop.is_set():
+                        yield self._interpret(utterance, reply if finish_reason == "stop" else reply[:boundary])
+                finally:
+                    chunks.close()
+        except ReconstructionConfigError:
+            raise
+        except Exception as exc:
+            raise ReconstructionError("Local reconstruction failed.") from exc
+
+    def _interpret(self, utterance: ReconstructionInput, reply: str) -> ReconstructionResult:
+        original = utterance.original_transcript
         language = utterance.language or self.settings.language
         result = parse_reply(original, language, reply)
         preferred = utterance.local_preferred_sentence

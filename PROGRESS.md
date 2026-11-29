@@ -555,3 +555,63 @@ Real localhost UDP packets drove nod → confirm and shake → reject, ignored m
 - The active tab indicator travels between tabs. The confirmation bar tracks time remaining on the current preview and clears when that preview is submitted, changed, or expires.
 - Windows visual checks used synthetic microphone readings in both themes and verified contrast, tab alignment, and all three speech previews at 970 × 670.
 - All 15 targeted Windows dashboard tests passed, including the confirmation timer and AirPods scan selection. NV1 reopened on Devices.
+
+### Faster offline conversation turns
+
+- The first complete ranked option can play privately while later options are generated in the background. Rejecting can wait for the next option alone, and confirming cancels outstanding generation. A confirmation is valid for one exact, fully played preview. Modes that announce all available stem patterns still prepare that list together.
+- The offline dashboard warms Whisper and Qwen in the background during startup. Whisper begins bounded decoding at short pauses during automatic capture. It reuses a result only if it covers the final audio, and a confident, complete phrase can use a shorter endpointing wait. Earlier long gaps in a turn delay early endpointing.
+- In two software benchmarks using installed local models, synthetic speech, and simulated audio endpoints, time from speech end to preview readiness fell from 15.19 s to 12.58 s and from 15.03 s to 11.51 s. Kokoro synthesis still took roughly 9 s in those turns. The dashboard exposes the readiness metric so future checks can distinguish speech processing from Bluetooth startup.
+- The Windows test suite ran 222 tests. 214 passed, including seven new regression tests. Eight graphical tests were skipped because Tk could not initialize Tcl in the test process.
+- The offline dashboard opened and responded in the regular Windows desktop session. A follow-up run of 36 targeted tests passed.
+- Physical AirPods playback and the adaptive pause behavior with the wearer remain to be tested on the updated build.
+
+### Two offline voices
+
+- Accessibility offers Heart and Michael from the installed Kokoro model. The offline default pace is 0.95×. Saved speeds still apply, and retired voice selections open as Heart.
+- Both presets rendered a complete 24 kHz sample offline. In two renders each, synthesis took 7.8–9.6 s on this PC. Physical AirPods playback and the wearer's preference remain to be checked.
+- All 223 tests passed in the Windows desktop session, including the two-choice picker, saved preferences, and private voice preview routing.
+
+### Layered dashboard and scrolling
+
+- Communication uses a wider animated microphone panel and three staggered, independently scrollable speech options. The current preview lifts above the other layers, and confirmation remains alongside the transcript.
+- Devices, Accessibility, and Memory group their controls into two columns with the same light and dark mint palette. All four pages have smooth scrolling and retain their scroll position between tabs.
+- Windows layout checks with simulated speech verified all four pages in both themes at 970 × 670. All three candidate sentences fit alongside the confirmation controls at that size. A wider window keeps the content centered.
+- All 225 Windows tests passed, including page scrolling and preserving an option's scroll position while its preview is active.
+- Removed the decorative wave from all four page headers. All 10 Windows dashboard tests passed after the change.
+
+### Single glass theme
+
+- NV1 uses one graphite and silver palette across Communication, Devices, Accessibility, Memory, and AirPods calibration. The floating navigation, voice panel, and layered speech options share rounded surfaces and a reflective edge. The appearance selector was removed.
+- Windows checks with simulated speech verified all four pages at 970 × 670, including all three candidates and the confirmation controls. The transcript, preview, session labels, and action buttons were checked for text contrast.
+- All 225 Windows tests passed, and the updated offline dashboard reopened and responded on the desktop.
+
+### Smoked charcoal glass
+
+- Dark surfaces and controls use one neutral charcoal palette. The panels and microphone lens render curved bevels, directional reflections, and edge refraction from an app-generated light field.
+- Windows visual checks covered all four pages at 970 × 670 and Communication at 1250 × 820. The three speech options and the confirmation controls fit at both sizes. The sampled text and button color pairs all exceeded 6:1 contrast.
+- All 17 dashboard and workflow tests passed after the material and color changes.
+
+### Simpler AirPods calibration and live recovery
+
+- Teaching takes two natural nods and two natural shakes. The app learns from both movements in each direction and uses the smaller observed range. The glance check and the final one-nod and one-shake verification remain in the guide.
+- Calibration advances as soon as the resting position is steady. Missing sensor data calls out the AirPods connection, and teaching gives a specific retry prompt if the movement is incomplete. After a missed gesture in Communication, the detector can settle at a slightly shifted resting position and wait for a new movement.
+- Synthetic checks covered a slower nod, a held glance, a changed resting position, and a missing motion stream. Testing with the wearer, AirPods and microphone remains pending.
+- The Windows suite passed all 227 tests. The slower-nod and held-glance regression also passed separately. NV1 reopened on Devices with automatic microphone capture disabled for the hardware check.
+
+### Emma and the Communication voice picker
+
+- Added Emma from the installed Kokoro voice bank, with British English pronunciation. Heart and Michael remain available. Emma rendered a 2.36 s sample at 24 kHz with no clipping.
+- Communication and Accessibility share the selected offline voice. The selected voice is fixed for an active session, and the Accessibility sample plays through the explicit private output.
+- All 15 targeted Windows tests passed, including switching to Emma, keeping both pickers in sync, and checking the private sample route with a mock.
+
+### Faster offline voice rendering
+
+- NV1 now prefers the full-precision Kokoro model on the CPU and still supports installations with only the previous INT8 model. Offline setup verifies the new model checksum. Heart, Michael, and Emma use the same voice bank and settings.
+- On this Windows PC, Emma rendered the same warm sample in 0.79 s with the full-precision model versus 8.74 s with INT8 at six ONNX threads. Through NV1's voice adapter, three short options rendered in 1.03 s, 0.77 s, and 0.82 s after a one-time 1.33 s model load.
+- All 229 tests and the offline launch check passed in the normal Windows session. Dashboard tests emitted Tcl callback warnings during teardown. Render benchmarks used synthetic text and in-memory audio. Live microphone and Bluetooth playback timing still need a hardware check.
+
+### AirPods calibration from a comfortable position
+
+- Removed the wearer-switch changes. Use **Devices → Calibrate AirPods** when the AirPods change wearers.
+- AirPods calibration guides the wearer to choose a comfortable resting position. The screen is only a reference for reading instructions. The glance, nod, and shake checks arm near that chosen position so a held turn after teaching cannot become the starting pose.
+- All 230 Windows tests passed, including a synthetic test of a wearer facing sideways and slightly down during setup. The updated NV1 application reopened and responded. Live calibration and confirmation with the wearer and AirPods remain pending.

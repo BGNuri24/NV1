@@ -289,8 +289,17 @@ class SynthesisSettings:
 
 WHISPER_MODEL = ENV_FILE.parent / ".tools" / "whisper-small.en"
 LLM_MODEL = ENV_FILE.parent / ".tools" / "qwen2.5-1.5b-instruct-q4_k_m.gguf"
-KOKORO_MODEL = ENV_FILE.parent / ".tools" / "kokoro-v1.0.int8.onnx"
+KOKORO_MODEL = ENV_FILE.parent / ".tools" / "kokoro-v1.0.onnx"
+KOKORO_INT8_MODEL = ENV_FILE.parent / ".tools" / "kokoro-v1.0.int8.onnx"
 KOKORO_VOICES = ENV_FILE.parent / ".tools" / "voices-v1.0.bin"
+OFFLINE_VOICES = {"Heart": "kokoro:af_heart", "Michael": "kokoro:am_michael", "Emma": "kokoro:bf_emma"}
+DEFAULT_OFFLINE_VOICE_LABEL = "Heart"
+DEFAULT_OFFLINE_VOICE = OFFLINE_VOICES[DEFAULT_OFFLINE_VOICE_LABEL]
+DEFAULT_OFFLINE_VOICE_SPEED = 0.95
+
+
+def resolve_offline_voice(voice: str | None) -> str:
+    return voice if voice in OFFLINE_VOICES.values() else DEFAULT_OFFLINE_VOICE
 
 
 @dataclass(frozen=True, slots=True)
@@ -302,7 +311,7 @@ class OfflineSettings:
     voice: str | None = None
     language: str = "en"
     threads: int = field(default_factory=lambda: max(1, min(8, (os.cpu_count() or 4) // 2)))
-    voice_speed: float = 1.0
+    voice_speed: float = DEFAULT_OFFLINE_VOICE_SPEED
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "voice", (self.voice or "").strip() or None)

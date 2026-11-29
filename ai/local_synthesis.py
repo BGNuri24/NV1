@@ -1,17 +1,15 @@
 """In-memory offline speech using Kokoro or a local Windows voice."""
 
 from functools import lru_cache
-from importlib.util import find_spec
 from math import log2
 from os import cpu_count
 from threading import Event
-from zipfile import BadZipFile
 
 import numpy as np
 
 from ai.synthesis import SynthesisError
 from audio.wav import AudioClip
-from config import KOKORO_MODEL, KOKORO_VOICES
+from config import DEFAULT_OFFLINE_VOICE_SPEED, KOKORO_INT8_MODEL, KOKORO_MODEL, KOKORO_VOICES, resolve_offline_voice
 
 SAPI_RATE = 24_000
 _SAFT_24KHZ_16BIT_MONO = 26
@@ -19,36 +17,13 @@ _SVSF_ASYNC = 1
 _SVSF_PURGE = 2
 _SVSF_IS_NOT_XML = 16
 _KOKORO_PREFIX = "kokoro:"
-_ENGLISH_ACCENTS = {"a": "US", "b": "UK"}
 _PHONEMIZER_LANGUAGES = {"a": "en-us", "b": "en-gb"}
 
 
-def offline_voice_choices() -> dict[str, str]:
-    """List selectable voices without loading the neural model."""
-    choices = {}
-    if KOKORO_MODEL.is_file() and KOKORO_VOICES.is_file() and find_spec("kokoro_onnx"):
-        try:
-            with np.load(KOKORO_VOICES, allow_pickle=False) as bank:
-                for voice in bank.files:
-                    accent = _ENGLISH_ACCENTS.get(voice[:1])
-                    if accent is not None:
-                        name = voice.partition("_")[2].replace("_", " ").title()
-                        choices[f"{name} · {accent} English · Kokoro"] = _KOKORO_PREFIX + voice
-        except (OSError, ValueError, TypeError, BadZipFile):
-            pass  # Keep the Windows choices available if the optional voice bank is unreadable.
-    try:
-        choices.update((name, name) for name in WindowsSapiSynthesizer().voices())
-    except SynthesisError:
-        pass
-    return choices
-
-
-def offline_synthesizer(voice: str | None, speed: float = 1.0):
+def offline_synthesizer(voice: str | None, speed: float = DEFAULT_OFFLINE_VOICE_SPEED) -> "KokoroSynthesizer":
     if not 0.25 <= speed <= 1.5:
         raise SynthesisError("Voice speed must be between 0.25 and 1.5.")
-    if voice and voice.startswith(_KOKORO_PREFIX):
-        return KokoroSynthesizer(voice.removeprefix(_KOKORO_PREFIX), speed)
-    return WindowsSapiSynthesizer(voice, speed=speed)
+    return KokoroSynthesizer(resolve_offline_voice(voice).removeprefix(_KOKORO_PREFIX), speed)
 
 
 @lru_cache(maxsize=1)
@@ -59,10 +34,11 @@ def _kokoro_engine():
 
         options = SessionOptions()
         options.intra_op_num_threads = min(6, cpu_count() or 4)
-        session = InferenceSession(KOKORO_MODEL, sess_options=options, providers=["CPUExecutionProvider"])
+        model = KOKORO_MODEL if KOKORO_MODEL.is_file() else KOKORO_INT8_MODEL
+        session = InferenceSession(model, sess_options=options, providers=["CPUExecutionProvider"])
         return Kokoro.from_session(session, str(KOKORO_VOICES))
     except Exception as exc:
-        raise SynthesisError("Kokoro could not load. Rerun offline setup or select a Windows voice.") from exc
+        raise SynthesisError(r"The offline voices could not load. Run scripts\setup.ps1 -Offline and try again.") from exc
 
 
 class KokoroSynthesizer:

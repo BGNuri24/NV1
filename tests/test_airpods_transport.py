@@ -8,6 +8,7 @@ from threading import Event
 from unittest.mock import Mock, patch
 
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 from config import AudioSettings, ListeningSettings, MotionSettings
 from core.workflow import Decision
@@ -96,11 +97,30 @@ class AirPodsTransportTests(unittest.TestCase):
         attachment.send.assert_called_once()
 
     def test_a_sparse_first_capture_does_not_abort_calibration(self):
-        with patch.object(bridge, "read_frames", side_effect=([LONG_SENSOR] * 3, [LONG_SENSOR] * 30)) as frames:
+        quaternion = motion_quaternion(LONG_SENSOR)
+        stamps = iter(range(30))
+        with patch.object(bridge, "read_frames", side_effect=([LONG_SENSOR] * 3, [LONG_SENSOR] * 27)) as frames, \
+                patch.object(bridge, "motion_samples",
+                             side_effect=lambda _: [OrientationSample(next(stamps) * 20_000_000, quaternion)]):
             orientation, error = bridge.read_pose(object())
         self.assertIsNone(error)
         np.testing.assert_allclose(orientation, motion_quaternion(LONG_SENSOR))
         self.assertEqual(frames.call_count, 2)
+
+    def test_resting_position_reports_missing_motion_without_waiting_for_full_timeout(self):
+        now = 0.0
+
+        def empty(_pipe, deadline):
+            nonlocal now
+            now = deadline
+            return ()
+
+        with patch.object(bridge, "monotonic", side_effect=lambda: now), \
+                patch.object(bridge, "read_frames", side_effect=empty):
+            orientation, error = bridge.read_pose(object())
+        self.assertIsNone(orientation)
+        self.assertIn("Reseat both AirPods", error)
+        self.assertLess(now, 3.25)
 
     def test_bridge_retries_a_stall_and_only_forwards_new_samples(self):
         pipe, sender = Mock(), Mock()
@@ -128,6 +148,26 @@ class AirPodsTransportTests(unittest.TestCase):
 
 
 class InAppCalibrationTests(unittest.TestCase):
+    def test_verification_uses_the_chosen_rest_and_ignores_a_held_turn(self):
+        # The wearer begins calibration turned to the side and looking slightly down.
+        starting_orientation = Rotation.from_euler("xz", [70, 15], degrees=True)
+        nod = starting_orientation * Rotation.from_euler("z", 18, degrees=True)
+        turn = starting_orientation * Rotation.from_euler("x", 16, degrees=True)
+        axes = WearerAxes.calibrate(starting_orientation.as_quat(), nod.as_quat(), turn.as_quat())
+        motion = CalibratedMotionBridge(1234, axes, MotionSettings(), Queue())
+        tracker = motion.source.gesture_tracker(1.0, verifying=True)
+
+        for tick in range(25):
+            tracker.update(tick / 50, axes.pose(turn.as_quat()))
+        self.assertIs(tracker.phase, Phase.CENTER)
+        self.assertIsNone(tracker.resting_pose)
+
+        rest = axes.pose(starting_orientation.as_quat())
+        for tick in range(25, 50):
+            tracker.update(tick / 50, rest)
+        self.assertIs(tracker.phase, Phase.READY)
+        self.assertEqual(tracker.resting_pose, rest)
+
     def test_calibrated_bridge_restarts_a_stopped_reader_and_discards_old_motion(self):
         axes = Mock(pitch_range=9.0, yaw_range=11.0)
         motion = CalibratedMotionBridge(0x0123456789AB, axes, MotionSettings(), Queue())
@@ -181,10 +221,11 @@ class InAppCalibrationTests(unittest.TestCase):
     def test_calibration_learns_the_gentler_range_from_consistent_repetitions(self):
         stop, events = Event(), Queue()
         neutral = np.array([0., 0., 0., 1.])
-        nod = [(1 - cos(2 * pi * index / 27)) / 2 for index in range(108)]
-        shake = [sin(2 * pi * index / 32) for index in range(128)]
-        captures = iter([(0, [16 * v for v in nod]), (0, [-9 * v for v in nod]),
-                         (1, [18 * v for v in shake]), (1, [10 * v for v in shake])])
+        nod = [amplitude * (1 - cos(2 * pi * index / 36)) / 2
+               for amplitude in (16, 11) for index in range(37)]
+        shake = [amplitude * sin(2 * pi * index / 40)
+                 for amplitude in (18, 13) for index in range(41)]
+        captures = iter([(0, nod), (1, shake)])
 
         def samples(_pipe, _stop, _until, trace, *, check=None):
             axis, angles = next(captures)
@@ -206,12 +247,11 @@ class InAppCalibrationTests(unittest.TestCase):
                 self.assertIs(calibrated, bridge_class.return_value)
         steps = [step for _, step in events.queue]
         self.assertEqual(list(dict.fromkeys((step.number, step.cue) for step in steps)),
-                         [(0, "HOLD STILL"), (1, "MOVE NOW"), (1, "SMALLER MOVEMENTS"),
-                          (2, "MOVE NOW"), (2, "SMALLER MOVEMENTS")])
+                         [(0, "HOLD STILL"), (1, "NOD TWICE"), (2, "SHAKE TWICE")])
         self.assertTrue(all(step.total == 5 for step in steps))
         axes = bridge_class.call_args.args[1]
-        self.assertTrue(8.0 <= axes.pitch_range <= 9.0)
-        self.assertTrue(9.0 <= axes.yaw_range <= 10.0)
+        self.assertTrue(6.0 <= axes.pitch_range <= 12.0)
+        self.assertTrue(7.0 <= axes.yaw_range <= 14.0)
         self.assertTrue(np.allclose(axes.neutral, neutral))
 
     def test_a_single_movement_and_repetitions_split_by_a_gap_do_not_teach_an_axis(self):

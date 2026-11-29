@@ -40,6 +40,7 @@ STEM_REVIEW_LABEL = "AirPods sequential review or buttons"
 STEM_SCAN_SECONDS = 6.0
 # Keep the recognition and reconstruction models across voice changes.
 _local_providers: dict[OfflineSettings, tuple] = {}
+_warming_models: set[OfflineSettings] = set()
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,26 +61,44 @@ class SessionOptions:
     stem: StemMode | None = None
 
 
-def _local(settings: OfflineSettings) -> tuple:
-    """Build the offline transcriber, reconstructor and synthesizer. Imports stay lazy for cloud users."""
-    from ai.local_synthesis import offline_synthesizer
-
-    model_settings = replace(settings, voice=None, voice_speed=1.0)
-    if model_settings not in _local_providers:
+def _local_models(settings: OfflineSettings) -> tuple:
+    if settings not in _local_providers:
         from ai.local_reconstruction import LocalLlamaReconstructor
         from ai.local_transcription import LocalWhisperTranscriber
 
-        transcriber = LocalWhisperTranscriber(model_settings)
-        reconstructor = LocalLlamaReconstructor(model_settings)
-        # The microphone can open before the models are needed for the first utterance.
-        _local_providers[model_settings] = transcriber, reconstructor
-    return (*_local_providers[model_settings], offline_synthesizer(settings.voice, settings.voice_speed))
+        _local_providers[settings] = LocalWhisperTranscriber(settings), LocalLlamaReconstructor(settings)
+    return _local_providers[settings]
+
+
+def _warm_offline_models(settings: OfflineSettings) -> None:
+    models = _local_models(settings)
+    if settings in _warming_models:
+        return
+    _warming_models.add(settings)
+
+    def warm() -> None:
+        for model in models:
+            try:
+                model.warm_up()
+            except Exception:
+                # Normal inference can still retry model loading and report its precise error.
+                pass
+
+    Thread(target=warm, name="offline-model-warm-up", daemon=True).start()
+
+
+def _local(settings: OfflineSettings) -> tuple:
+    """Build the offline providers. Native Windows voice objects belong to this thread."""
+    from ai.local_synthesis import offline_synthesizer
+
+    model_settings = replace(settings, voice=None, voice_speed=1.0)
+    return (*_local_models(model_settings), offline_synthesizer(settings.voice, settings.voice_speed))
 
 
 def _providers(options: "SessionOptions") -> tuple:
     if options.offline:
         settings = OfflineSettings.load()
-        speed = options.voice_speed if options.voice_speed is not None else 1.0
+        speed = options.voice_speed if options.voice_speed is not None else settings.voice_speed
         return _local(replace(settings, voice=options.voice or settings.voice, voice_speed=speed))
     if not all(options.consent):
         raise ValueError("Enable all three cloud processing permissions in Devices to start.")
@@ -249,9 +268,13 @@ def _motion_prompt(controls: GestureControls) -> str:
     if controls.failed:
         return "AirPods motion unavailable. Use the buttons."
     if not controls.seen_face:
+        if controls.trace.samples:
+            return "Let your head rest briefly."
+        if monotonic() - controls.after >= 2:
+            return "Waiting for AirPods motion. Reseat both earbuds or use the buttons."
         return "Waiting for AirPods motion."
     if tracker.phase is Phase.CENTER:
-        return "Hold your head still for a moment."
+        return "Let your head rest briefly."
     if tracker.phase is Phase.READY:
         return "Ready · Nod to speak, shake to skip"
     return "Reading your head movement…"
@@ -259,10 +282,11 @@ def _motion_prompt(controls: GestureControls) -> str:
 
 def _check_ordinary_motion(controls, stop, notify, show_step) -> bool:
     """Require a real held glance to finish without either decision firing."""
-    deadline = monotonic() + 35.0
+    started = monotonic()
+    deadline = started + 18.0
     controls.arm(Confirmation(uuid4(), uuid4(), deadline))
-    status = MotionStep(3, "Check an ordinary glance", "Look at the screen and rest your head briefly.",
-                        "This checks that an everyday glance keeps the preview private.",
+    status = MotionStep(3, "Check a glance down", "Return to your starting head position and pause.",
+                        "We’ll check that an everyday glance keeps the preview private.",
                         CALIBRATION_STEPS, "HOLD STILL")
     shown = None
     origin = held_since = returned_since = last_at = None
@@ -285,7 +309,7 @@ def _check_ordinary_motion(controls, stop, notify, show_step) -> bool:
                     pitch = abs(pose.pitch - origin.pitch)
                     yaw = abs(pose.yaw - origin.yaw)
                     if returning:
-                        if pitch <= 2.7 and yaw <= 3.5:
+                        if pitch <= max(2.7, controls.tracker.pitch_threshold * 0.55) and yaw <= 4.5:
                             if returned_since is None:
                                 returned_since = last_at
                             elif last_at - returned_since >= 0.25:
@@ -301,12 +325,15 @@ def _check_ordinary_motion(controls, stop, notify, show_step) -> bool:
                         held_since = None
             step = status
             if returning:
-                step = replace(status, cue="LOOK BACK UP", instruction="Look back at the screen and let your head rest.")
+                step = replace(status, cue="LOOK BACK UP", instruction="Return to your starting position and pause.")
             elif held_since is not None:
-                step = replace(status, cue="KEEP LOOKING DOWN", instruction="Stay there until the instruction changes.")
+                step = replace(status, cue="KEEP LOOKING DOWN", instruction="Stay there for a moment.")
             elif origin is not None:
                 step = replace(status, cue="LOOK DOWN",
-                               instruction="Lower your chin as if reading something below the screen.")
+                               instruction="Look down and stay there until you see Look back up.")
+            elif not controls.seen_face and monotonic() - controls.after >= 2:
+                step = replace(status, cue="WAITING FOR AIRPODS",
+                               instruction="Check that both AirPods are in your ears and connected.")
             if step != shown:
                 show_step(step)
                 shown = step
@@ -314,7 +341,12 @@ def _check_ordinary_motion(controls, stop, notify, show_step) -> bool:
     finally:
         controls.disarm()
     if not stop.is_set():
-        notify("The glance check did not finish. Follow Look down, Keep looking down, and Look back up in order.")
+        if origin is None and controls.seen_face:
+            notify("Return to your starting head position and pause before the glance. Then choose Try again.")
+        elif returning:
+            notify("The glance check is waiting for you to look back up. Choose Try again and follow each cue.")
+        else:
+            notify("The glance check needs one look down and back up. Choose Try again to repeat the check.")
     return False
 
 
@@ -333,7 +365,7 @@ def _test_airpods_motion(settings: MotionSettings, stop, notify, *, source=None,
         return False
     with (AirPodsMotion(settings) if source is None else nullcontext(source)) as motion:
         controls = (_calibrate_motion(motion, stop, notify) if source is None else
-                    GestureControls(source, source.gesture_tracker(settings.sensitivity),
+                    GestureControls(source, source.gesture_tracker(settings.sensitivity, verifying=thorough),
                                     notice=notify, recover_tracking=True))
         if controls is None:
             return False
@@ -342,7 +374,7 @@ def _test_airpods_motion(settings: MotionSettings, stop, notify, *, source=None,
         missing = {Decision.CONFIRM: "nod", Decision.REJECT: "shake"}
         feedback = ""
         attempt_started = monotonic()
-        deadline = attempt_started + 45
+        deadline = attempt_started + 22
         token = Confirmation(uuid4(), uuid4(), deadline)
         last_step = None
         last_phase = Phase.CENTER
@@ -375,7 +407,7 @@ def _test_airpods_motion(settings: MotionSettings, stop, notify, *, source=None,
                     feedback = ""
                     last_phase = Phase.CENTER
                     attempt_started = monotonic()
-                    deadline = attempt_started + 45
+                    deadline = attempt_started + 22
                     token = Confirmation(uuid4(), uuid4(), deadline)
                     controls.arm(token)
                 elif controls.failed:
@@ -393,13 +425,15 @@ def _test_airpods_motion(settings: MotionSettings, stop, notify, *, source=None,
                     if thorough:
                         name = missing[expected]
                         if tracker.phase is Phase.CENTER:
-                            cue, instruction = "HOLD STILL", "Look ahead comfortably. Wait for MOVE NOW."
+                            cue, instruction = "HOLD STILL", "Return to your starting head position and pause."
+                            if not controls.seen_face and monotonic() - controls.after >= 2:
+                                cue = "WAITING FOR AIRPODS"
+                                instruction = "Check that both AirPods are in your ears and connected."
                         elif tracker.phase is Phase.READY:
                             cue = "MOVE NOW"
-                            instruction = ("Dip your chin and lift it back in one smooth motion." if name == "nod" else
-                                           "Turn toward one shoulder, then the other, keeping your chin level.")
+                            instruction = ("Nod yes once." if name == "nod" else "Shake no once, side to side.")
                         else:
-                            cue, instruction = "READING MOTION", "Finish the movement and relax your head."
+                            cue, instruction = "READING MOTION", "Finish the movement and return to your starting position."
                         if tracker.phase is Phase.CENTER and last_phase in (Phase.FIRST, Phase.OPPOSITE, Phase.RETURN):
                             feedback = _GESTURE_HINTS.get(tracker.miss, "Movement missed. Rest briefly and try again.")
                         hint = feedback or (f"Waiting for a clear {name}." if monotonic() - attempt_started >= 5 else "")
@@ -453,6 +487,8 @@ def _session(options: SessionOptions, manual: bool, decisions, events, stop, neu
     workflow = CommunicationWorkflow(
         audio, transcriber, reconstructor, synthesizer, confirmation_seconds=options.confirmation_seconds,
         personalization=personal, expose_details=True, stem_mode=stem_mode,
+        stream_options=getattr(reconstructor, "stream_options", None) if options.offline else None,
+        begin_pause_transcription=getattr(transcriber, "begin_pause_transcription", None) if options.offline else None,
     )
     finished = Event()
 
@@ -517,7 +553,7 @@ def _session(options: SessionOptions, manual: bool, decisions, events, stop, neu
                     if options.offline and controls is not None:
                         events.put(("mode", MOTION_LABEL))
                 _decide(workflow, controls, decisions, stop, stem_mode=stem_mode,
-                        gesture_feedback=gesture_feedback if motion_source is not None else None,
+                        gesture_feedback=gesture_feedback if options.motion is not None else None,
                         trace=notify if motion_trace_enabled() else None)
                 view = workflow.view()
                 events.put(("view", view))
@@ -553,17 +589,25 @@ def worker(requests, decisions, events, stop) -> None:
             return
         try:
             if command == "devices":
+                configured_voice = None
+                if data:
+                    try:
+                        settings = OfflineSettings.load()
+                        configured_voice = settings.voice
+                        _warm_offline_models(replace(settings, voice=None, voice_speed=1.0))
+                    except (TranscriptionError, ReconstructionError, ValueError):
+                        # Device discovery remains usable if the offline models have not been installed.
+                        pass
                 devices = [device for device in list_devices() if device.selectable]
                 if data:
-                    from ai.local_synthesis import offline_voice_choices
-
                     try:
                         profile = ProfileStore().read()
                     except ProfileError as exc:
                         profile = None
                         events.put(("error", str(exc)))
-                    events.put(("offline_voices", (offline_voice_choices(), profile.offline_voice if profile else None,
-                                                    profile.voice_speed if profile else None)))
+                    saved_voice = profile.offline_voice if profile else None
+                    saved_speed = profile.voice_speed if profile else None
+                    events.put(("offline_voice_preferences", (saved_voice or configured_voice, saved_speed)))
                 events.put(("devices", (devices, AudioSettings.load())))
             elif command == "cameras":
                 events.put(("cameras", _cameras(stop)))

@@ -1,6 +1,7 @@
 """Local speech scoring and bounded utterance segmentation."""
 
 from collections import deque
+from collections.abc import Callable
 from math import ceil, gcd
 from pathlib import Path
 from typing import Protocol
@@ -17,6 +18,7 @@ FRAME_SECONDS = 0.032
 MODEL_RATE = 16000
 MODEL_FRAME = 512
 Samples = NDArray[np.float32]
+PauseCallback = Callable[[int, Callable[[], AudioClip]], bool]
 
 
 class VoiceDetector(Protocol):
@@ -101,21 +103,28 @@ class Utterance:
         self.pre_roll = round(settings.pre_roll_seconds / block_seconds)
         self.silence = ceil(settings.silence_seconds / block_seconds)
         self.tail = round(0.20 / block_seconds)
+        self.early_silence = ceil(max(1.8, settings.silence_seconds - 0.7) / block_seconds)
+        self.pause_guard = ceil(0.45 / block_seconds)
         self.max_frames = round(settings.max_seconds * rate)
         self.rate = rate
         self.block_size = block_size
         self.history: deque[tuple[Samples, bool]] = deque(maxlen=self.pre_roll + self.onset_window)
         self.blocks: list[Samples] = []
         self.quiet = 0
+        self.longest_pause = 0
 
     @property
     def recording(self) -> bool:
         return bool(self.blocks)
 
-    def push(self, block: Samples, speech: bool) -> AudioClip | None:
+    def push(self, block: Samples, speech: bool, on_pause: PauseCallback | None = None) -> AudioClip | None:
         if self.recording:
             self.blocks.append(block)
-            self.quiet = 0 if speech else self.quiet + 1
+            if speech:
+                self.longest_pause = max(self.longest_pause, self.quiet)
+                self.quiet = 0
+            else:
+                self.quiet += 1
         else:
             self.history.append((block, speech))
             if not speech:
@@ -126,8 +135,17 @@ class Utterance:
                 return None
             self.blocks = [samples for samples, _ in recent[max(0, voiced[-self.minimum] - self.pre_roll):]]
             self.history.clear()
-        if self.quiet < self.silence and len(self.blocks) * self.block_size < self.max_frames:
+        if self.quiet >= self.silence:
+            return self._clip(len(self.blocks) - max(0, self.quiet - self.tail))
+        if len(self.blocks) * self.block_size >= self.max_frames:
+            return self._clip(len(self.blocks))
+        if on_pause is None or self.quiet < self.tail:
             return None
-        trim = max(0, self.quiet - self.tail) if self.quiet >= self.silence else 0
-        count = len(self.blocks) - trim
+        count = len(self.blocks) - (self.quiet - self.tail)
+        ready = on_pause(count * self.block_size, lambda: self._clip(count))
+        if ready and self.quiet >= max(self.early_silence, self.longest_pause + self.pause_guard):
+            return self._clip(count)
+        return None
+
+    def _clip(self, count: int) -> AudioClip:
         return AudioClip(np.concatenate(self.blocks[:count])[:self.max_frames, None], self.rate)

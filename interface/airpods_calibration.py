@@ -5,8 +5,6 @@ from dataclasses import dataclass, replace
 from threading import Event, Thread
 from time import monotonic
 
-import numpy as np
-
 from vision.airpods_bridge import motion_pipe, read_frames, read_pose, stream_motion
 from vision.airpods_motion import CalibratedAirPodsMotion
 from vision.airpods_pose import WearerAxes, motion_samples, repeated_direction
@@ -27,22 +25,26 @@ class MotionStep:
     total: int = 2
     cue: str = ""
 
-_NOD = MotionStep(1, "Learn your nod", "Look ahead. Dip your chin down, then lift it back to where you started.",
-                  "Repeat at a comfortable pace until the screen changes.", CALIBRATION_STEPS, "MOVE NOW")
-_SHAKE = MotionStep(2, "Learn your shake", "Turn toward one shoulder, then the other. Keep your chin level.",
-                    "Repeat at a comfortable pace until the screen changes.", CALIBRATION_STEPS, "MOVE NOW")
+_NOD = MotionStep(1, "Teach a nod", "Nod yes twice, as you normally would.",
+                  "Dip your chin and bring it back up each time.", CALIBRATION_STEPS, "NOD TWICE")
+_SHAKE = MotionStep(2, "Teach a shake", "Shake no twice, side to side.",
+                    "Keep your chin level. Either side can go first.", CALIBRATION_STEPS, "SHAKE TWICE")
 
 
 def _read_samples(pipe, stop, until, samples, *, check=None):
+    last_motion = monotonic()
     while monotonic() < until:
         if stop.is_set():
             raise InterruptedError("Calibration cancelled.")
         for frame in read_frames(pipe, min(until, monotonic() + 0.12)):
             for sample in motion_samples(frame):
-                if not samples or sample.timestamp_ns > samples[-1].timestamp_ns:
+                if sample.quaternion is not None and (not samples or sample.timestamp_ns > samples[-1].timestamp_ns):
                     samples.append(sample)
+                    last_motion = monotonic()
         if check is not None and (result := check(samples)) is not None:
             return result
+        if monotonic() - last_motion >= 3:
+            raise RuntimeError("AirPods motion stopped. Reseat both AirPods, then choose Try again.")
     return None
 
 
@@ -50,55 +52,37 @@ def _demonstrate(pipe, stop, events, step, check):
     events.put(("motion_step", step))
     shown = step
 
+    started = monotonic()
+
     def recognize(samples):
         nonlocal shown
         if not samples:
             return None
         newest = samples[-1].timestamp_ns
-        samples[:] = [sample for sample in samples if newest - sample.timestamp_ns <= 5_000_000_000]
+        samples[:] = [sample for sample in samples if newest - sample.timestamp_ns <= 7_000_000_000]
         # Check the shorter tail first so a change of direction between steps clears quickly.
         recent = [sample for sample in samples if newest - sample.timestamp_ns <= 2_500_000_000]
+        hint = ""
         for window in (recent, samples):
             try:
                 learned = check(window)
             except ValueError as exc:
-                hint = replace(step, detail=str(exc))
-                if hint != shown:
-                    events.put(("motion_step", hint))
-                    shown = hint
+                hint = str(exc)
                 continue
             if learned is not None:
                 return learned
+        detail = hint or ("Try two more smooth movements, with a brief pause between them."
+                          if monotonic() - started >= 5 else step.detail)
+        update = replace(step, detail=detail)
+        if update != shown:
+            events.put(("motion_step", update))
+            shown = update
         return None
 
-    result = _read_samples(pipe, stop, monotonic() + 25.0, [], check=recognize)
+    result = _read_samples(pipe, stop, started + 18.0, [], check=recognize)
     if result is None:
         raise RuntimeError(f"{step.title} timed out. Try a clear, comfortable movement and keep repeating it.")
     return result
-
-
-def _learn_direction(pipe, stop, events, step, estimate):
-    typical = _demonstrate(pipe, stop, events, step, estimate)
-    gentle_step = replace(step, instruction="Repeat the same motion with a smaller, comfortable movement.",
-                          cue="SMALLER MOVEMENTS")
-
-    def match(samples):
-        gentle = estimate(samples)
-        if gentle is None:
-            return None
-        return _combine_examples(typical, gentle)
-
-    return _demonstrate(pipe, stop, events, gentle_step, match)
-
-
-def _combine_examples(typical, gentle):
-    usual_range, small_range = np.linalg.norm(typical), np.linalg.norm(gentle)
-    first, second = typical / usual_range, gentle / small_range
-    alignment = float(first @ second)
-    if abs(alignment) < 0.90:
-        raise ValueError("Repeat the same gesture. NV1 is seeing movement in a different direction.")
-    direction = first + (second if alignment >= 0 else -second)
-    return min(usual_range, small_range) * direction / np.linalg.norm(direction)
 
 
 def _forward_motion(address, pipe, connection, axes, finished, source, events):
@@ -133,7 +117,7 @@ def _forward_motion(address, pipe, connection, axes, finished, source, events):
                     notify(message)
                     return
                 attempts += 1
-                notify("Reconnecting AirPods motion. Face straight ahead when it returns.")
+                notify("Reconnecting AirPods motion. Let your head rest when it returns.")
                 finished.wait(0.5)
 
 
@@ -176,15 +160,15 @@ def guided_motion(settings, address, stop, events):
     with ExitStack() as setup:
         pipe = setup.enter_context(motion_pipe(address, cancelled=stop.is_set))
         events.put(("motion_step", MotionStep(0, "Find your resting position",
-                                             "Sit comfortably and look at the screen. Keep your head still for a moment.",
-                                             "Wear both AirPods. The next step will appear automatically.",
+                                             "Hold your head still in a comfortable position.",
+                                             "Face any direction. Keep both AirPods in.",
                                              CALIBRATION_STEPS, "HOLD STILL")))
         neutral, error = read_pose(pipe, stop.is_set)
         if neutral is None:
             raise RuntimeError(error)
 
-        pitch = _learn_direction(pipe, stop, events, _NOD,
-                                 lambda samples: repeated_direction(neutral, samples, side_to_side=False, explain=True))
+        pitch = _demonstrate(pipe, stop, events, _NOD,
+                             lambda samples: repeated_direction(neutral, samples, side_to_side=False, explain=True))
 
         def estimate_shake(samples):
             yaw = repeated_direction(neutral, samples, side_to_side=True, explain=True)
@@ -192,7 +176,7 @@ def guided_motion(settings, address, stop, events):
                 WearerAxes.from_directions(neutral, pitch, yaw)
             return yaw
 
-        yaw = _learn_direction(pipe, stop, events, _SHAKE, estimate_shake)
+        yaw = _demonstrate(pipe, stop, events, _SHAKE, estimate_shake)
         axes = WearerAxes.from_directions(neutral, pitch, yaw)
         if stop.is_set():
             raise InterruptedError("Motion test cancelled.")
